@@ -1,4 +1,4 @@
-﻿# Copyright (C) 2026 BQ
+# Copyright (C) 2026 BQ
 #
 # 本文件是「练题台 · Better CP Learner」的一部分。
 #
@@ -106,7 +106,7 @@ class VerdictBadge(QWidget):
         v = self._verdict
         if not v:
             painter.setBrush(Qt.NoBrush)
-            pen = QPen(QColor("#33415a"), 1, Qt.DashLine)
+            pen = QPen(QColor("#cdd5e0"), 1, Qt.DashLine)
             painter.setPen(pen)
             painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 5, 5)
             painter.setPen(QColor(P.dim2))
@@ -117,13 +117,8 @@ class VerdictBadge(QWidget):
             painter.end()
             return
 
-        label, fg, bg = cfg.VERDICT_STYLE.get(v, (v, P.dim, "rgba(139,152,168,.15)"))
+        label, fg, bg = cfg.VERDICT_STYLE.get(v, (v, P.dim, P.panel2))
         c = QColor(bg)
-        if bg.startswith("rgba"):
-            # rgba 字符串手工拆
-            inside = bg[bg.index("(") + 1 : bg.rindex(")")]
-            r, g, b, a = [float(x) for x in inside.split(",")]
-            c = QColor(int(r), int(g), int(b), int(a * 255))
 
         painter.setBrush(QBrush(c))
         painter.setPen(Qt.NoPen)
@@ -219,7 +214,6 @@ class SectionTitle(QWidget):
                 f"padding:2px 7px; border-radius:4px;"
             )
             lay.addWidget(self.tag)
-
         lay.addStretch(1)
 
         if right:

@@ -1,4 +1,4 @@
-﻿# Copyright (C) 2026 BQ
+# Copyright (C) 2026 BQ
 #
 # 本文件是「练题台 · Better CP Learner」的一部分。
 #
@@ -69,9 +69,9 @@ class RadarChart(QWidget):
 
         cx = self.width() / 2
         cy = self.height() / 2
-        # 留出标签的地方；半径跟着控件大小走，别画成一粒小点
-        radius = min(self.width() / 2 - 95, self.height() / 2 - 55)
-        radius = max(60.0, radius)
+        # 留出标签的地方；半径尽量撑满，浅色下细线更吃空间
+        radius = min(self.width() / 2 - 88, self.height() / 2 - 46)
+        radius = max(70.0, radius)
 
         # 角度：从正上方开始，顺时针
         start_angle = -math.pi / 2
@@ -145,16 +145,16 @@ class RadarChart(QWidget):
 
     @staticmethod
     def _ratio_color(ratio: float) -> QColor:
-        """通过率越低越红，越高越绿。"""
+        """通过率越低越红，越高越绿。浅色下用中深度色，保证在白底上看得清。"""
         if ratio < 0.4:
-            return QColor(P.bad)
+            return QColor("#dc2626")
         if ratio < 0.55:
-            return QColor("#ff8f6b")
+            return QColor("#ea580c")
         if ratio < 0.7:
-            return QColor(P.warn)
+            return QColor("#d97706")
         if ratio < 0.85:
-            return QColor("#a8d97a")
-        return QColor(P.ok)
+            return QColor("#65a30d")
+        return QColor("#16a34a")
 
     # -- 交互 ------------------------------------------------------------
 
@@ -165,8 +165,8 @@ class RadarChart(QWidget):
 
         cx = self.width() / 2
         cy = self.height() / 2
-        radius = min(self.width() / 2 - 95, self.height() / 2 - 55)
-        radius = max(60.0, radius)
+        radius = min(self.width() / 2 - 88, self.height() / 2 - 46)
+        radius = max(70.0, radius)
 
         pos = event.position()
         dx, dy = pos.x() - cx, pos.y() - cy

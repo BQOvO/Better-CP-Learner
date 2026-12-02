@@ -1,4 +1,4 @@
-﻿# Copyright (C) 2026 BQ
+# Copyright (C) 2026 BQ
 #
 # 本文件是「练题台 · Better CP Learner」的一部分。
 #
@@ -184,14 +184,14 @@ class BarChart(QWidget):
                 painter.setPen(Qt.NoPen)
             elif self._highlight_last and i == n - 1:
                 grad = QLinearGradient(x, y, x, h)
-                grad.setColorAt(0, QColor("#ffd166"))
-                grad.setColorAt(1, QColor("#e08a2e"))
+                grad.setColorAt(0, QColor("#f0b429"))
+                grad.setColorAt(1, QColor("#d97706"))
                 painter.setBrush(QBrush(grad))
                 painter.setPen(Qt.NoPen)
             else:
                 grad = QLinearGradient(x, y, x, h)
-                grad.setColorAt(0, QColor(P.accent))
-                grad.setColorAt(1, QColor("#1e5f78"))
+                grad.setColorAt(0, QColor("#7ba6ec"))
+                grad.setColorAt(1, QColor("#2563eb"))
                 painter.setBrush(QBrush(grad))
                 painter.setPen(Qt.NoPen)
 
@@ -309,7 +309,13 @@ class ProgressRow(QWidget):
         self._right = right_text
         self._c1 = color_from
         self._c2 = color_to
-        self.setMinimumHeight(26)
+        self.setMinimumHeight(28)
+        self.setMaximumHeight(28)
+
+    def sizeHint(self):  # noqa: N802
+        from PySide6.QtCore import QSize
+
+        return QSize(300, 28)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
@@ -317,16 +323,23 @@ class ProgressRow(QWidget):
         w, h = self.width(), self.height()
         mid = h / 2
 
-        # 名字
+        # 名字：先量宽度，超了就截断，别压到进度条上
         painter.setPen(QColor(P.txt))
         f = QFont(painter.font())
         f.setPointSize(9)
         painter.setFont(f)
-        painter.drawText(QRectF(0, 0, 78, h),
-                         Qt.AlignLeft | Qt.AlignVCenter, self._name)
+        metrics = painter.fontMetrics()
+        name_w = 78
+        label = self._name
+        if metrics.horizontalAdvance(label) > name_w - 6:
+            while label and metrics.horizontalAdvance(label + "…") > name_w - 6:
+                label = label[:-1]
+            label = label + "…" if label else ""
+        painter.drawText(QRectF(0, 0, name_w - 4, h),
+                         Qt.AlignLeft | Qt.AlignVCenter, label)
 
         # 轨道
-        track_x, track_w = 86.0, w - 86.0 - 44.0
+        track_x, track_w = 86.0, w - 86.0 - 46.0
         if track_w > 10:
             painter.setBrush(QBrush(QColor(P.heat0)))
             painter.setPen(Qt.NoPen)
@@ -340,8 +353,8 @@ class ProgressRow(QWidget):
             painter.setBrush(QBrush(grad))
             painter.drawRoundedRect(QRectF(track_x, mid - 3.5, fw, 7), 3.5, 3.5)
 
-        # 右边
+        # 右边百分比
         painter.setPen(QColor(P.dim))
-        painter.drawText(QRectF(w - 42, 0, 42, h),
+        painter.drawText(QRectF(w - 44, 0, 44, h),
                          Qt.AlignRight | Qt.AlignVCenter, self._right)
         painter.end()

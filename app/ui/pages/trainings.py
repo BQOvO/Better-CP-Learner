@@ -1,4 +1,4 @@
-﻿# Copyright (C) 2026 BQ
+# Copyright (C) 2026 BQ
 #
 # 本文件是「练题台 · Better CP Learner」的一部分。
 #
@@ -38,6 +38,7 @@ from app.core.models import Problem, Training
 from app.core.parser import parse_input
 from app.ui.state import AppState
 from app.ui.theme import P
+from app.ui.widgets.layoututil import clear_layout
 from app.ui.widgets.common import (
     HLine, OjChip, Panel, SectionTitle, VerdictBadge, make_label,
 )
@@ -61,7 +62,7 @@ class TrainingCard(QFrame):
                 border-radius: 10px;
             }}
             QFrame#tcard:hover {{
-                border-color: #3a4d63;
+                border-color: #c7d4e6;
                 background: {P.panel3};
             }}
         """)
@@ -101,7 +102,7 @@ class TrainingCard(QFrame):
             fill = QFrame()
             fill.setStyleSheet(
                 f"background: qlineargradient(x1:0,y1:0,x2:1,y2:0,"
-                f"stop:0 {P.ok}, stop:1 #7ad9a0); border:none; border-radius:2px;"
+                f"stop:0 {P.ok}, stop:1 #4ade80); border:none; border-radius:2px;"
             )
             bar_lay.addWidget(fill, int(ratio * 100))
             bar_lay.addWidget(QWidget(), max(1, int((1 - ratio) * 100)))
@@ -135,10 +136,14 @@ class ProblemRow(QFrame):
         self._oj = item.oj
         self._lid = item.local_id
         self.setCursor(Qt.PointingHandCursor)
-        self.setStyleSheet("""
-            QFrame { background: transparent; border: none;
-                     border-bottom: 1px solid #1e2732; }
-            QFrame:hover { background: #212b38; }
+        self.setObjectName("problemRow")
+        self.setStyleSheet(f"""
+            QFrame#problemRow {{
+                background: transparent;
+                border: none;
+                border-bottom: 1px solid {P.line2};
+            }}
+            QFrame#problemRow:hover {{ background: {P.panel2}; }}
         """)
         self.setMinimumHeight(56)
 
@@ -218,7 +223,7 @@ class AddProblemsDialog(QDialog):
             "P1328 P1055\nhttps://www.luogu.com.cn/problem/P1035\n1921C 1850F"
         )
         self.edit.setStyleSheet(
-            f"font-family:Consolas; font-size:12px; background:#131920;"
+            f"font-family:Consolas; font-size:12px; background:{P.panel2};"
         )
         self.edit.textChanged.connect(self._on_text)
         lay.addWidget(self.edit)
@@ -420,10 +425,7 @@ class TrainingsPage(QWidget):
     # -- 分类页签 --------------------------------------------------------
 
     def _build_categories(self) -> None:
-        while self.cat_bar.count():
-            it = self.cat_bar.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
+        clear_layout(self.cat_bar)
 
         for name in ["全部", "按书", "按专题", "临时", "洛谷题单"]:
             btn = QPushButton(name)
@@ -439,8 +441,8 @@ class TrainingsPage(QWidget):
     @staticmethod
     def _cat_style(active: bool) -> str:
         if active:
-            return (f"background:rgba(79,195,247,.13); color:{P.accent};"
-                    f"border:1px solid rgba(79,195,247,.35); border-radius:6px;"
+            return (f"background:{P.accent_bg}; color:{P.accent};"
+                    f"border:1px solid #c7d9fb; border-radius:6px;"
                     f"padding:6px 13px; font-size:12px;")
         return (f"background:transparent; color:{P.dim}; border:1px solid transparent;"
                 f"border-radius:6px; padding:6px 13px; font-size:12px;")
@@ -465,10 +467,7 @@ class TrainingsPage(QWidget):
         self.btn_del.setVisible(False)
         self._current_tid = None
 
-        while self.card_grid.count():
-            it = self.card_grid.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
+        clear_layout(self.card_grid)
 
         trainings = self.state.trainings()
         if self._filter_group != "全部":
@@ -508,13 +507,7 @@ class TrainingsPage(QWidget):
         self.btn_edit.setVisible(True)
         self.btn_del.setVisible(True)
 
-        while self.detail_lay.count():
-            it = self.detail_lay.takeAt(0)
-            w = it.widget()
-            if w:
-                w.deleteLater()
-            elif it.layout():
-                self._clear_layout(it.layout())
+        clear_layout(self.detail_lay)
 
         # 面包屑
         crumb = QHBoxLayout()
@@ -551,7 +544,7 @@ class TrainingsPage(QWidget):
             d = QLabel(training.description)
             d.setWordWrap(True)
             d.setStyleSheet(
-                f"color:#b9c7d6; font-size:12.5px; line-height:180%; border:none;"
+                f"color:{P.dim}; font-size:12.5px; line-height:180%; border:none;"
             )
             desc_panel.body.addWidget(d)
             self.detail_lay.addWidget(desc_panel)
@@ -624,15 +617,7 @@ class TrainingsPage(QWidget):
 
         self.detail_lay.addStretch(1)
 
-    @staticmethod
-    def _clear_layout(layout) -> None:
-        while layout.count():
-            it = layout.takeAt(0)
-            w = it.widget()
-            if w:
-                w.deleteLater()
-            elif it.layout():
-                TrainingsPage._clear_layout(it.layout())
+
 
     # -- 操作 ------------------------------------------------------------
 

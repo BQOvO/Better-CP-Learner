@@ -1,4 +1,4 @@
-﻿# Copyright (C) 2026 BQ
+# Copyright (C) 2026 BQ
 #
 # 本文件是「练题台 · Better CP Learner」的一部分。
 #
@@ -47,7 +47,7 @@ def make_logo_pixmap(size: int = 32) -> QPixmap:
     painter.setPen(Qt.NoPen)
     painter.drawRoundedRect(QRectF(0, 0, size, size), size * 0.24, size * 0.24)
 
-    painter.setPen(QColor("#0b0f14"))
+    painter.setPen(QColor("#ffffff"))
     f = QFont("Microsoft YaHei UI")
     f.setPixelSize(int(size * 0.56))
     f.setBold(True)
@@ -58,7 +58,14 @@ def make_logo_pixmap(size: int = 32) -> QPixmap:
 
 
 class TabButton(QPushButton):
-    """页签按钮。"""
+    """页签按钮。
+
+    注意：千万别重写 nextCheckState()。QButtonGroup 的互斥是靠 Qt 在点击时
+    调 nextCheckState() 来「先取消同组其他按钮、再选中自己」的，
+    一旦把它改成空实现，互斥就失效，点过的页签会全部保持选中状态。
+    页签本来也不能取消选中，所以这里只需要保证「点已选中的那个不取消」——
+    用 setAutoExclusive 交给 QButtonGroup 处理就行。
+    """
 
     def __init__(self, text: str, parent: Optional[QWidget] = None) -> None:
         super().__init__(text, parent)
@@ -66,11 +73,13 @@ class TabButton(QPushButton):
         self.setCursor(Qt.PointingHandCursor)
         self.setFlat(True)
         self._refresh_style()
+        self.toggled.connect(lambda _: self._refresh_style())
 
     def _refresh_style(self) -> None:
         checked = self.isChecked()
         color = P.accent if checked else P.dim
         border = f"2px solid {P.accent}" if checked else "2px solid transparent"
+        weight = "600" if checked else "400"
         self.setStyleSheet(f"""
             QPushButton {{
                 background: transparent;
@@ -79,17 +88,10 @@ class TabButton(QPushButton):
                 color: {color};
                 padding: 8px 19px;
                 font-size: 13px;
+                font-weight: {weight};
             }}
             QPushButton:hover {{ color: {P.txt}; }}
         """)
-
-    def setChecked(self, checked: bool) -> None:  # noqa: N802
-        super().setChecked(checked)
-        self._refresh_style()
-
-    def nextCheckState(self) -> None:  # noqa: N802
-        # 页签不允许"取消选中"，点了就是选中
-        pass
 
 
 class MainWindow(QMainWindow):
@@ -121,6 +123,9 @@ class MainWindow(QMainWindow):
 
         self._pages: dict[str, QWidget] = {}
         self._build_pages()
+
+        self._init_tray()
+        self._init_reminder()
 
         self._sync_timer = QTimer(self)
         self._sync_timer.setInterval(30 * 60 * 1000)
@@ -223,6 +228,80 @@ class MainWindow(QMainWindow):
 
         self.switch_to("概览")
         self.refresh_header()
+
+    # -- 托盘与提醒 ------------------------------------------------------
+
+    def _init_tray(self) -> None:
+        """托盘图标。窗口最小化之后，提醒得靠它弹出来。"""
+        from PySide6.QtWidgets import QSystemTrayIcon, QMenu
+
+        self.tray = QSystemTrayIcon(QIcon(make_logo_pixmap(64)), self)
+        self.tray.setToolTip(f"{cfg.APP_NAME} · {cfg.APP_NAME_EN}")
+
+        menu = QMenu()
+        act_show = menu.addAction("打开练题台")
+        act_show.triggered.connect(self._show_from_tray)
+        menu.addSeparator()
+        act_quit = menu.addAction("退出")
+        act_quit.triggered.connect(self._quit_app)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(
+            lambda reason: self._show_from_tray()
+            if reason == QSystemTrayIcon.DoubleClick else None
+        )
+        self.tray.show()
+
+    def _show_from_tray(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _quit_app(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        if getattr(self, "tray", None):
+            self.tray.hide()
+        QApplication.quit()
+
+    def _init_reminder(self) -> None:
+        """比赛提醒。"""
+        from app.ui.reminder import ContestReminder, reminder_text
+
+        self.reminder = ContestReminder(self.state.store, self)
+        self.reminder.due.connect(self._on_contest_due)
+        self.reminder.start()
+
+    def _on_contest_due(self, contest, remaining: int, started: bool) -> None:
+        from PySide6.QtWidgets import QSystemTrayIcon
+
+        title, body = reminder_text(contest, remaining, started)
+
+        if getattr(self, "tray", None) and self.tray.isVisible():
+            self.tray.showMessage(
+                title, body,
+                QSystemTrayIcon.Information, 12000,
+            )
+        else:
+            # 没有托盘就退化成窗口内提示
+            QMessageBox.information(self, title, body)
+
+        # 让比赛页的倒计时立刻反映最新状态
+        page = self._pages.get("比赛")
+        if page and hasattr(page, "refresh"):
+            page.refresh()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        """关窗口时缩到托盘，别直接退出——不然提醒就没了。"""
+        if getattr(self, "tray", None) and self.tray.isVisible():
+            event.ignore()
+            self.hide()
+            self.tray.showMessage(
+                cfg.APP_NAME,
+                "还在后台跑着，有比赛会提醒你。要彻底退出，右键托盘图标选「退出」。",
+                self.tray.Information, 5000,
+            )
+            return
+        super().closeEvent(event)
 
     def switch_to(self, name: str) -> None:
         page = self._pages.get(name)
