@@ -30,6 +30,7 @@ import sys
 import time
 import zipfile
 from pathlib import Path
+from typing import Optional
 
 ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist"
@@ -85,14 +86,62 @@ def build(fast: bool = False) -> bool:
     return True
 
 
-def make_zip(version: str) -> Path:
-    """压成可发布的 zip。"""
+def find_iscc() -> Optional[Path]:
+    """找 Inno Setup 的命令行编译器。"""
+    candidates = [
+        Path(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"),
+        Path(r"C:\Program Files\Inno Setup 6\ISCC.exe"),
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Inno Setup 6" / "ISCC.exe",
+        Path(r"C:\Program Files (x86)\Inno Setup 7\ISCC.exe"),
+        Path(r"C:\Program Files\Inno Setup 7\ISCC.exe"),
+    ]
+    for p in candidates:
+        if p.is_file():
+            return p
+    found = shutil.which("iscc")
+    return Path(found) if found else None
+
+
+def make_installer(version: str) -> Optional[Path]:
+    """用 Inno Setup 打一个 setup.exe。
+
+    setup.exe 比 zip 好用：双击就能装、有卸载入口、能静默升级。
+    """
+    iscc = find_iscc()
+    if iscc is None:
+        print("\n[跳过] 没找到 Inno Setup（ISCC.exe），只出 zip。")
+        print("       装一下：winget install JRSoftware.InnoSetup")
+        return None
+
+    iss = ROOT / "build" / "installer.iss"
+    if not iss.is_file():
+        print(f"\n[跳过] 找不到安装脚本 {iss}")
+        return None
+
+    print(f"\n打安装包（{iscc.name}）…")
+    code = run([str(iscc), f"/DAppVersion={version}", str(iss)])
+    if code != 0:
+        print(f"安装包编译失败，退出码 {code}")
+        return None
+
+    out = DIST / f"CPPLearner-{version}-windows-x64-setup.exe"
+    if not out.is_file():
+        print(f"没生成 {out.name}")
+        return None
+    print(f"安装包完成 {out.stat().st_size / 1048576:.1f} MB")
+    return out
+
+
+def make_zip(version: str, keep: bool = False) -> Optional[Path]:
+    """压成 zip（老格式，留着做兜底）。
+
+    现在主推 setup.exe，zip 只在 Inno Setup 没装时才生成。
+    """
     out = DIST / f"CPPLearner-{version}-windows-x64.zip"
     if out.exists():
         out.unlink()
     print(f"压缩到 {out.name} …")
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-        # 解压后直接在 exe 目录，所以不套顶层文件夹
         for f in APP_DIR.rglob("*"):
             if f.is_file():
                 z.write(f, f.relative_to(APP_DIR))
@@ -154,6 +203,8 @@ def main() -> int:
     ap.add_argument("--fast", action="store_true", help="不清缓存，快一点")
     ap.add_argument("--no-deploy", action="store_true", help="不拷到 E:\\CPPLearner-BQ")
     ap.add_argument("--no-deps", action="store_true", help="不装依赖")
+    ap.add_argument("--with-zip", action="store_true",
+                    help="出了安装包之外，再压一份 zip")
     args = ap.parse_args()
 
     version = read_version()
@@ -169,7 +220,12 @@ def main() -> int:
         return 1
 
     if args.release:
-        make_zip(version)
+        # 主推安装包；没装 Inno Setup 就退回 zip
+        setup = make_installer(version)
+        if setup is None:
+            make_zip(version)
+        elif args.with_zip:
+            make_zip(version)
 
     ok = True
     if not args.no_deploy:

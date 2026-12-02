@@ -50,6 +50,34 @@ def excepthook(exc_type, exc_value, exc_tb) -> None:
         )
 
 
+def single_instance_guard() -> bool:
+    """建一个命名互斥量，让安装程序知道程序正在跑。
+
+    名字必须跟 build/installer.iss 里的 AppMutex 一致，
+    否则更新时安装程序不知道怎么等我们退出，会报「文件被占用」。
+
+    返回 True 表示这是第一个实例，False 表示已经有程序在跑了。
+    """
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        ERROR_ALREADY_EXISTS = 183
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        handle = kernel32.CreateMutexW(None, False, "BetterCPLearner-SingleInstance")
+        if not handle:
+            return True
+        if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+            return False
+        # 故意不 CloseHandle：进程活着期间要一直持有
+        return True
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def main() -> int:
     setup_logging()
     sys.excepthook = excepthook
@@ -69,6 +97,10 @@ def main() -> int:
         except ImportError:
             pass
         return selftest.run_webengine_selftest()
+
+    if not single_instance_guard():
+        log.info("已经有一个实例在跑，退出")
+        return 0
 
     log.info("启动 %s %s", cfg.APP_NAME, cfg.VERSION)
 

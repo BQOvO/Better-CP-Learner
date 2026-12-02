@@ -11,26 +11,102 @@
 #
 # 你应该已经随本项目收到了 GNU Affero 通用公共许可证的副本。
 # 如果没有，见 <https://www.gnu.org/licenses/>。
-"""设置页：账号、登录、更新、数据管理。"""
+"""设置页。
+
+分成几块：
+  外观    —— 主题、缩放、动画
+  账号    —— CF 用户名、洛谷登录
+  同步    —— 自动同步间隔、洛谷补题上限
+  更新    —— 检查与安装
+  数据    —— 数据库位置、清缓存、关于
+"""
 
 from __future__ import annotations
 
-import webbrowser
 from typing import Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
-    QScrollArea, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QMessageBox, QPushButton, QScrollArea, QSlider, QVBoxLayout, QWidget,
 )
 
 from app import config as cfg
 from app.ui.state import AppState
 from app.ui.theme import P
-from app.ui.widgets.common import HLine, Panel, SectionTitle, make_label
+from app.ui.widgets.layoututil import clear_layout
+
+
+class SettingCard(QFrame):
+    """一块设置卡片：标题 + 说明 + 内容。"""
+
+    def __init__(self, title: str, desc: str = "",
+                 parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("settingCard")
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 16, 20, 18)
+        lay.setSpacing(0)
+
+        head = QLabel(title)
+        head.setStyleSheet(
+            f"color:{P.txt}; font-size:14px; font-weight:600; background:transparent;"
+        )
+        lay.addWidget(head)
+
+        if desc:
+            d = QLabel(desc)
+            d.setWordWrap(True)
+            d.setStyleSheet(
+                f"color:{P.dim}; font-size:11px; background:transparent;"
+            )
+            lay.addSpacing(4)
+            lay.addWidget(d)
+
+        lay.addSpacing(14)
+        self.body = QVBoxLayout()
+        self.body.setSpacing(10)
+        lay.addLayout(self.body)
+
+
+class SettingRow(QWidget):
+    """一行：左边标题和说明，右边控件。"""
+
+    def __init__(self, title: str, desc: str = "",
+                 parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setStyleSheet("background: transparent;")
+
+        h = QHBoxLayout(self)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(14)
+
+        left = QVBoxLayout()
+        left.setSpacing(3)
+        t = QLabel(title)
+        t.setStyleSheet(
+            f"color:{P.txt}; font-size:12.5px; background:transparent;"
+        )
+        left.addWidget(t)
+        if desc:
+            d = QLabel(desc)
+            d.setWordWrap(True)
+            d.setStyleSheet(
+                f"color:{P.dim2}; font-size:10.5px; background:transparent;"
+            )
+            left.addWidget(d)
+        h.addLayout(left, 1)
+
+        self.right = QHBoxLayout()
+        self.right.setSpacing(8)
+        h.addLayout(self.right)
 
 
 class SettingsPage(QWidget):
+    theme_changed = Signal(str)   # "light" / "dark"
+    ui_changed = Signal()         # 需要重设样式
+
     def __init__(self, state: AppState, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.state = state
@@ -49,185 +125,291 @@ class SettingsPage(QWidget):
         scroll.setWidget(body)
         self.lay = QVBoxLayout(body)
         self.lay.setContentsMargins(0, 0, 8, 0)
-        self.lay.setSpacing(11)
+        self.lay.setSpacing(12)
 
+        self.lay.addWidget(self._build_appearance())
         self.lay.addWidget(self._build_account())
         self.lay.addWidget(self._build_luogu())
+        self.lay.addWidget(self._build_sync())
         self.lay.addWidget(self._build_update())
         self.lay.addWidget(self._build_data())
         self.lay.addStretch(1)
 
+    # -- 外观 ------------------------------------------------------------
+
+    def _build_appearance(self) -> SettingCard:
+        card = SettingCard(
+            "外观", "改完立刻生效。深色适合晚上刷题，浅色白天更清楚。"
+        )
+
+        self.theme_combo = QComboBox()
+        self.theme_combo.addItem("浅色", "light")
+        self.theme_combo.addItem("深色", "dark")
+        cur = self.state.store.get_setting("theme", "light")
+        self.theme_combo.setCurrentIndex(0 if cur == "light" else 1)
+        self.theme_combo.currentIndexChanged.connect(self._on_theme)
+        self.theme_combo.setFixedWidth(120)
+
+        row = SettingRow("主题", "整体配色")
+        row.right.addWidget(self.theme_combo)
+        card.body.addWidget(row)
+
+        # 界面缩放
+        self.scale_combo = QComboBox()
+        for label, val in [("100%", "1.0"), ("110%", "1.1"),
+                           ("125%", "1.25"), ("150%", "1.5")]:
+            self.scale_combo.addItem(label, val)
+        cur_scale = self.state.store.get_setting("ui_scale", "1.0")
+        idx = max(0, self.scale_combo.findData(cur_scale))
+        self.scale_combo.setCurrentIndex(idx)
+        self.scale_combo.setFixedWidth(120)
+        self.scale_combo.currentIndexChanged.connect(self._on_scale)
+
+        row2 = SettingRow("界面缩放", "字太小看不清就把整体放大，重启后完全生效")
+        row2.right.addWidget(self.scale_combo)
+        card.body.addWidget(row2)
+
+        # 动画
+        self.anim_check = QCheckBox()
+        self.anim_check.setChecked(
+            self.state.store.get_setting("animations", "1") == "1"
+        )
+        self.anim_check.toggled.connect(self._on_anim)
+
+        row3 = SettingRow(
+            "界面动画", "关掉能少占一点 CPU，低配机器上更顺"
+        )
+        row3.right.addWidget(self.anim_check)
+        card.body.addWidget(row3)
+
+        return card
+
     # -- 账号 ------------------------------------------------------------
 
-    def _build_account(self) -> Panel:
-        p = Panel()
-        p.body.addWidget(SectionTitle("Codeforces"))
+    def _build_account(self) -> SettingCard:
+        card = SettingCard("Codeforces", "CF 的数据是公开的，不用登录，填用户名就行。")
 
-        row = QHBoxLayout()
-        row.setSpacing(9)
+        row = SettingRow("用户名", "比如 tourist")
         self.cf_handle = QLineEdit()
-        self.cf_handle.setPlaceholderText("你的 CF 用户名，比如 tourist")
+        self.cf_handle.setPlaceholderText("你的 CF 用户名")
         self.cf_handle.setText(self.state.cf_handle)
-        row.addWidget(self.cf_handle, 1)
+        self.cf_handle.setFixedWidth(240)
+        row.right.addWidget(self.cf_handle)
 
         btn = QPushButton("保存")
         btn.clicked.connect(self._save_cf)
-        row.addWidget(btn)
+        row.right.addWidget(btn)
 
         btn_test = QPushButton("验证")
         btn_test.clicked.connect(self._test_cf)
-        row.addWidget(btn_test)
-        p.body.addLayout(row)
+        row.right.addWidget(btn_test)
+        card.body.addWidget(row)
+        return card
 
-        p.body.addWidget(make_label(
-            "Codeforces 的数据是公开的，不用登录，填用户名就行。",
-            P.dim2, 10.5,
-        ))
-        return p
+    # -- 洛谷 ------------------------------------------------------------
 
-    def _build_luogu(self) -> Panel:
-        p = Panel()
-        p.body.addWidget(SectionTitle("洛谷"))
+    def _build_luogu(self) -> SettingCard:
+        card = SettingCard(
+            "洛谷",
+            "洛谷没有公开接口，提交记录必须带登录凭证。登录窗口是软件自己内嵌的浏览器，"
+            "凭据存在软件自己的目录里，不会去读你系统浏览器的数据。",
+        )
 
         self.luogu_status = QLabel("")
         self.luogu_status.setWordWrap(True)
-        p.body.addWidget(self.luogu_status)
+        self.luogu_status.setStyleSheet(
+            f"font-size:11.5px; background:transparent;"
+        )
+        card.body.addWidget(self.luogu_status)
 
-        row = QHBoxLayout()
-        row.setSpacing(9)
-
+        row = SettingRow("登录状态", "")
         self.luogu_uid = QLineEdit()
-        self.luogu_uid.setPlaceholderText("洛谷 UID（数字，登录后自动填）")
+        self.luogu_uid.setPlaceholderText("洛谷 UID（登录后自动填）")
         self.luogu_uid.setText(self.state.luogu_uid)
-        self.luogu_uid.setFixedWidth(220)
-        row.addWidget(self.luogu_uid)
+        self.luogu_uid.setFixedWidth(180)
+        row.right.addWidget(self.luogu_uid)
 
         btn_login = QPushButton("登录洛谷")
         btn_login.setObjectName("primary")
         btn_login.clicked.connect(self._login_luogu)
-        row.addWidget(btn_login)
+        row.right.addWidget(btn_login)
 
         btn_logout = QPushButton("退出登录")
         btn_logout.clicked.connect(self._logout_luogu)
-        row.addWidget(btn_logout)
-
-        row.addStretch(1)
-        p.body.addLayout(row)
-
-        p.body.addWidget(make_label(
-            "洛谷没有公开接口，提交记录必须带登录凭证。点「登录洛谷」会在软件里"
-            "开一个浏览器窗口，你正常登录，凭据留在软件自己的目录里，"
-            "不会动你系统浏览器的数据。",
-            P.dim2, 10.5,
-        ))
+        row.right.addWidget(btn_logout)
+        card.body.addWidget(row)
 
         # 手动粘贴兜底
-        p.body.addWidget(HLine())
-        p.body.addWidget(make_label("手动粘贴（内嵌浏览器用不了时的后路）", P.dim, 11))
+        self.manual_box = QWidget()
+        self.manual_box.setStyleSheet("background: transparent;")
+        mv = QVBoxLayout(self.manual_box)
+        mv.setContentsMargins(0, 6, 0, 0)
+        mv.setSpacing(8)
 
-        row2 = QHBoxLayout()
-        row2.setSpacing(9)
+        tip = QLabel("手动粘贴（内嵌浏览器用不了时的后路）：在浏览器登录后按 F12，"
+                     "Application → Cookies 里找这两个值")
+        tip.setWordWrap(True)
+        tip.setStyleSheet(f"color:{P.dim2}; font-size:10.5px; background:transparent;")
+        mv.addWidget(tip)
+
+        row2 = QWidget()
+        row2.setStyleSheet("background: transparent;")
+        h2 = QHBoxLayout(row2)
+        h2.setContentsMargins(0, 0, 0, 0)
+        h2.setSpacing(9)
+
         self.client_id = QLineEdit()
         self.client_id.setPlaceholderText("__client_id")
         self.client_id.setText(self.state.luogu_client_id)
-        row2.addWidget(self.client_id, 1)
+        h2.addWidget(self.client_id, 1)
 
         self.c3vk = QLineEdit()
         self.c3vk.setPlaceholderText("C3VK")
         self.c3vk.setText(self.state.luogu_c3vk)
-        row2.addWidget(self.c3vk, 1)
+        h2.addWidget(self.c3vk, 1)
 
         btn_save = QPushButton("保存")
         btn_save.clicked.connect(self._save_luogu_manual)
-        row2.addWidget(btn_save)
-        p.body.addLayout(row2)
+        h2.addWidget(btn_save)
+        mv.addWidget(row2)
+        card.body.addWidget(self.manual_box)
 
         self._refresh_luogu_status()
-        return p
+        return card
 
-    def _build_update(self) -> Panel:
-        p = Panel()
-        p.body.addWidget(SectionTitle("更新", f"当前 {cfg.VERSION}"))
+    # -- 同步 ------------------------------------------------------------
 
-        row = QHBoxLayout()
-        row.setSpacing(9)
+    def _build_sync(self) -> SettingCard:
+        card = SettingCard("同步", "控制数据多久拉一次、补题补到多深。")
 
+        self.auto_combo = QComboBox()
+        for label, val in [("不自动", "0"), ("15 分钟", "15"),
+                           ("30 分钟", "30"), ("1 小时", "60"),
+                           ("3 小时", "180")]:
+            self.auto_combo.addItem(label, val)
+        cur = self.state.store.get_setting("auto_sync_minutes", "30")
+        self.auto_combo.setCurrentIndex(max(0, self.auto_combo.findData(cur)))
+        self.auto_combo.setFixedWidth(120)
+        self.auto_combo.currentIndexChanged.connect(self._on_auto_sync)
+
+        row = SettingRow("自动同步", "软件开着的时候，隔多久自动拉一次新数据")
+        row.right.addWidget(self.auto_combo)
+        card.body.addWidget(row)
+
+        # 补题上限
+        self.fill_combo = QComboBox()
+        for label, val in [("100 道", "100"), ("300 道", "300"),
+                           ("全部", "9999")]:
+            self.fill_combo.addItem(label, val)
+        cur_fill = self.state.store.get_setting("fill_limit", "300")
+        self.fill_combo.setCurrentIndex(max(0, self.fill_combo.findData(cur_fill)))
+        self.fill_combo.setFixedWidth(120)
+        self.fill_combo.currentIndexChanged.connect(self._on_fill_limit)
+
+        row2 = SettingRow(
+            "一次补多少题",
+            "洛谷题目的标签要逐题抓，第一次同步会慢。调小能快点，但标签会不全",
+        )
+        row2.right.addWidget(self.fill_combo)
+        card.body.addWidget(row2)
+
+        btn_now = QPushButton("立刻同步一次")
+        btn_now.setObjectName("primary")
+        btn_now.clicked.connect(self._sync_now)
+
+        row3 = SettingRow("手动同步", "跟右上角那个「同步数据」一样")
+        row3.right.addWidget(btn_now)
+        card.body.addWidget(row3)
+
+        return card
+
+    # -- 更新 ------------------------------------------------------------
+
+    def _build_update(self) -> SettingCard:
+        card = SettingCard("更新", "从 GitHub 取最新版本，下载后自动替换并重启。")
+
+        row = SettingRow("版本", f"当前 {cfg.VERSION}")
         self.update_status = QLabel("还没检查过")
-        self.update_status.setStyleSheet(f"color:{P.dim2}; font-size:11.5px;")
-        row.addWidget(self.update_status, 1)
+        self.update_status.setStyleSheet(
+            f"color:{P.dim2}; font-size:11.5px; background:transparent;"
+        )
+        row.right.addWidget(self.update_status)
 
         self.btn_check = QPushButton("检查更新")
         self.btn_check.clicked.connect(self._check_update)
-        row.addWidget(self.btn_check)
+        row.right.addWidget(self.btn_check)
 
         self.btn_install = QPushButton("下载并安装")
-        self.btn_install.setObjectName("primary")
         self.btn_install.setEnabled(False)
         self.btn_install.clicked.connect(self._install_update)
-        row.addWidget(self.btn_install)
-
-        p.body.addLayout(row)
+        row.right.addWidget(self.btn_install)
+        card.body.addWidget(row)
 
         self.update_notes = QLabel("")
         self.update_notes.setWordWrap(True)
-        self.update_notes.setStyleSheet(f"color:{P.dim}; font-size:11px;")
-        p.body.addWidget(self.update_notes)
-
-        p.body.addWidget(make_label(
-            f"从 GitHub 的 {cfg.GITHUB_OWNER}/{cfg.GITHUB_REPO} 取最新版本。",
-            P.dim2, 10,
-        ))
-        return p
-
-    def _build_data(self) -> Panel:
-        p = Panel()
-        p.body.addWidget(SectionTitle("数据"))
-
-        p.body.addWidget(make_label(
-            f"数据库：{cfg.db_path()}", P.dim2, 10,
-        ))
-
-        row = QHBoxLayout()
-        row.setSpacing(9)
-        btn_open = QPushButton("打开数据文件夹")
-        btn_open.clicked.connect(
-            lambda: self.state.open_url(str(cfg.data_dir()))
+        self.update_notes.setStyleSheet(
+            f"color:{P.dim}; font-size:11px; background:transparent;"
         )
-        row.addWidget(btn_open)
+        self.update_notes.setVisible(False)
+        card.body.addWidget(self.update_notes)
+
+        return card
+
+    # -- 数据 ------------------------------------------------------------
+
+    def _build_data(self) -> SettingCard:
+        card = SettingCard("数据", "所有东西都存在本地，没有云端。")
+
+        db_label = QLabel(f"数据库：{cfg.db_path()}")
+        db_label.setWordWrap(True)
+        db_label.setStyleSheet(
+            f"color:{P.dim2}; font-size:10.5px; background:transparent;"
+        )
+        card.body.addWidget(db_label)
+
+        row = SettingRow("文件操作", "")
+        btn_open = QPushButton("打开数据文件夹")
+        btn_open.clicked.connect(lambda: self.state.open_url(str(cfg.data_dir())))
+        row.right.addWidget(btn_open)
+
+        btn_clear = QPushButton("清空浏览器缓存")
+        btn_clear.setToolTip("登录态不会丢，只清页面缓存，卡的时候用")
+        btn_clear.clicked.connect(self._clear_browser_cache)
+        row.right.addWidget(btn_clear)
 
         btn_about = QPushButton("关于")
         btn_about.clicked.connect(self._about)
-        row.addWidget(btn_about)
+        row.right.addWidget(btn_about)
+        card.body.addWidget(row)
 
-        row.addStretch(1)
-        p.body.addLayout(row)
-        return p
+        return card
 
-    # -- 操作 ------------------------------------------------------------
+    # -- 外观回调 --------------------------------------------------------
 
-    def refresh(self) -> None:
-        self.cf_handle.setText(self.state.cf_handle)
-        self.luogu_uid.setText(self.state.luogu_uid)
-        self.client_id.setText(self.state.luogu_client_id)
-        self.c3vk.setText(self.state.luogu_c3vk)
-        self._refresh_luogu_status()
+    def _on_theme(self, index: int) -> None:
+        key = self.theme_combo.itemData(index) or "light"
+        self.state.store.set_setting("theme", key)
+        self.theme_changed.emit(key)
 
-    def _refresh_luogu_status(self) -> None:
-        if self.state.has_luogu_auth:
-            uid = self.state.luogu_uid or "（uid 未填）"
-            self.luogu_status.setText(
-                f'<span style="color:{P.ok}">● 已登录</span>　UID {uid}'
-            )
-        else:
-            self.luogu_status.setText(
-                f'<span style="color:{P.dim2}">○ 未登录</span>　'
-                f'登录后才能同步洛谷的提交记录'
-            )
+    def _on_scale(self, index: int) -> None:
+        val = self.scale_combo.itemData(index) or "1.0"
+        self.state.store.set_setting("ui_scale", val)
+        QMessageBox.information(
+            self, "缩放已保存",
+            f"界面缩放设成 {self.scale_combo.currentText()}。\n\n"
+            f"这个值在下次启动时完全生效。"
+        )
+
+    def _on_anim(self, on: bool) -> None:
+        self.state.store.set_setting("animations", "1" if on else "0")
+
+    # -- 账号回调 --------------------------------------------------------
 
     def _save_cf(self) -> None:
         self.state.cf_handle = self.cf_handle.text()
-        QMessageBox.information(self, "存好了",
-                                f"CF 用户名存成 {self.state.cf_handle or '（空）'}")
+        QMessageBox.information(
+            self, "存好了", f"CF 用户名存成 {self.state.cf_handle or '（空）'}"
+        )
 
     def _test_cf(self) -> None:
         from app.sources.codeforces import CodeforcesSource
@@ -241,37 +423,56 @@ class SettingsPage(QWidget):
         if err:
             QMessageBox.warning(self, "验证没通过", err)
         else:
-            QMessageBox.information(self, "验证通过", f"{handle} 这个用户在 CF 上存在。")
+            QMessageBox.information(
+                self, "验证通过", f"{handle} 这个用户在 CF 上存在。"
+            )
+
+    # -- 洛谷回调 --------------------------------------------------------
+
+    def _refresh_luogu_status(self) -> None:
+        if self.state.has_luogu_auth:
+            uid = self.state.luogu_uid or "（uid 未填）"
+            self.luogu_status.setText(
+                f'<span style="color:{P.ok}; font-weight:600;">● 已登录</span>'
+                f'　UID {uid}'
+            )
+        else:
+            self.luogu_status.setText(
+                f'<span style="color:{P.dim2};">○ 未登录</span>　'
+                f'登录后才能同步洛谷的提交记录'
+            )
 
     def _login_luogu(self) -> None:
-        from app.ui.pages.login_dialog import LuoguLoginDialog
         from app.sources.luogu import LuoguSource
+        from app.ui.pages.login_dialog import LuoguLoginDialog
 
         dlg = LuoguLoginDialog(self)
 
         def on_login(cookies: dict[str, str]) -> None:
             cid = cookies.get("__client_id", "")
             c3 = cookies.get("C3VK", "")
-            if cid:
-                self.state.luogu_client_id = cid
-                self.state.luogu_c3vk = c3
-                self.client_id.setText(cid)
-                self.c3vk.setText(c3)
+            if not cid:
+                return
+            self.state.luogu_client_id = cid
+            self.state.luogu_c3vk = c3
+            self.client_id.setText(cid)
+            self.c3vk.setText(c3)
 
-                # 顺手把 uid 取出来
-                try:
-                    src = LuoguSource("", {"__client_id": cid, "C3VK": c3})
-                    uid = src.whoami()
-                    if uid:
-                        self.state.luogu_uid = uid
-                        self.luogu_uid.setText(uid)
-                except Exception:  # noqa: BLE001
-                    pass
+            try:
+                src = LuoguSource("", {"__client_id": cid, "C3VK": c3})
+                uid = src.whoami()
+                if uid:
+                    self.state.luogu_uid = uid
+                    self.luogu_uid.setText(uid)
+            except Exception:  # noqa: BLE001
+                pass
 
-                self._refresh_luogu_status()
-                QMessageBox.information(self, "登录好了",
-                                        "洛谷登录态已经拿到了，可以点「同步数据」。")
-                dlg.accept()
+            self._refresh_luogu_status()
+            QMessageBox.information(
+                self, "登录好了",
+                "洛谷登录态已经拿到了，可以点「同步数据」了。"
+            )
+            dlg.accept()
 
         dlg.logged_in.connect(on_login)
         dlg.exec()
@@ -290,15 +491,33 @@ class SettingsPage(QWidget):
         self._refresh_luogu_status()
         QMessageBox.information(self, "存好了", "洛谷凭据已保存。")
 
-    # -- 更新 ------------------------------------------------------------
+    # -- 同步回调 --------------------------------------------------------
+
+    def _on_auto_sync(self, index: int) -> None:
+        val = self.auto_combo.itemData(index) or "30"
+        self.state.store.set_setting("auto_sync_minutes", val)
+        self.state.auto_sync_changed.emit()
+
+    def _on_fill_limit(self, index: int) -> None:
+        val = self.fill_combo.itemData(index) or "300"
+        self.state.store.set_setting("fill_limit", val)
+
+    def _sync_now(self) -> None:
+        win = self.window()
+        if hasattr(win, "start_sync"):
+            win.start_sync()
+
+    # -- 更新回调 --------------------------------------------------------
 
     def _check_update(self) -> None:
-        from app.update.updater import Updater
         from app.ui.pages.sync_worker import UpdateCheckWorker
+        from app.update.updater import Updater
 
         self.btn_check.setEnabled(False)
         self.update_status.setText("正在检查…")
-        self.update_status.setStyleSheet(f"color:{P.dim}; font-size:11.5px;")
+        self.update_status.setStyleSheet(
+            f"color:{P.dim}; font-size:11.5px; background:transparent;"
+        )
 
         self._updater = Updater(cfg.VERSION)
         self._update_worker = UpdateCheckWorker(self._updater)
@@ -308,52 +527,58 @@ class SettingsPage(QWidget):
     def _on_update_checked(self, info) -> None:
         self.btn_check.setEnabled(True)
         if info is None:
-            self.update_status.setText("检查失败：连不上 GitHub，或者仓库还没有发布版本")
-            self.update_status.setStyleSheet(f"color:{P.warn}; font-size:11.5px;")
+            self.update_status.setText("检查失败：连不上 GitHub，或仓库还没发布版本")
+            self.update_status.setStyleSheet(
+                f"color:{P.warn}; font-size:11.5px; background:transparent;"
+            )
             return
 
         from app.update.updater import is_newer
 
         if is_newer(info.version, cfg.VERSION):
             self._release_info = info
-            self.update_status.setText(
-                f'发现新版本 {info.version}（当前 {cfg.VERSION}）'
+            self.update_status.setText(f"有新版本 {info.version}")
+            self.update_status.setStyleSheet(
+                f"color:{P.ok}; font-size:11.5px; background:transparent;"
             )
-            self.update_status.setStyleSheet(f"color:{P.ok}; font-size:11.5px;")
             self.btn_install.setEnabled(bool(info.asset_url))
             body = (info.body or "").strip()
-            if len(body) > 400:
-                body = body[:400] + "…"
+            if len(body) > 500:
+                body = body[:500] + "…"
             self.update_notes.setText(body)
+            self.update_notes.setVisible(bool(body))
         else:
             self.update_status.setText(f"已经是最新版（{cfg.VERSION}）")
-            self.update_status.setStyleSheet(f"color:{P.dim2}; font-size:11.5px;")
+            self.update_status.setStyleSheet(
+                f"color:{P.dim2}; font-size:11.5px; background:transparent;"
+            )
             self.btn_install.setEnabled(False)
+            self.update_notes.setVisible(False)
 
     def _install_update(self) -> None:
         info = self._release_info
         if not info:
             return
 
+        from PySide6.QtWidgets import QApplication, QProgressDialog
+
         from app.update.updater import Updater
-        from PySide6.QtWidgets import QProgressDialog
-        from PySide6.QtCore import Qt as _Qt
 
         updater = Updater(cfg.VERSION)
         dlg = QProgressDialog("正在下载更新…", "取消", 0, 100, self)
         dlg.setWindowTitle("更新")
-        dlg.setWindowModality(_Qt.WindowModal)
+        dlg.setWindowModality(Qt.WindowModal)
         dlg.setMinimumDuration(0)
 
         def on_progress(done: int, total: int, _text: str) -> None:
             if total > 0:
                 dlg.setValue(int(done / total * 100))
+                dlg.setLabelText(
+                    f"正在下载更新… {done / 1048576:.1f} / {total / 1048576:.1f} MB"
+                )
             else:
                 dlg.setValue(0)
-            dlg.setLabelText(
-                f"正在下载更新… {done / 1048576:.1f} / {total / 1048576:.1f} MB"
-                if total else f"正在下载更新… {done / 1048576:.1f} MB"
-            )
+                dlg.setLabelText(f"正在下载更新… {done / 1048576:.1f} MB")
 
         try:
             path = updater.download(info, progress=on_progress)
@@ -371,12 +596,27 @@ class SettingsPage(QWidget):
 
         r = QMessageBox.question(
             self, "准备重启",
-            "更新已经准备好。点「是」关掉程序，它会自动替换并重新打开。",
+            "更新已经准备好了。点「是」关掉程序，它会自动替换并重新打开。",
         )
         if r == QMessageBox.Yes:
-            from PySide6.QtWidgets import QApplication
-
             QApplication.quit()
+
+    # -- 数据回调 --------------------------------------------------------
+
+    def _clear_browser_cache(self) -> None:
+        import shutil
+
+        target = cfg.browser_data_dir() / "cache"
+        if not target.exists():
+            QMessageBox.information(self, "没什么可清的", "缓存目录还不存在。")
+            return
+        try:
+            shutil.rmtree(target, ignore_errors=True)
+            QMessageBox.information(
+                self, "清完了", "浏览器缓存已清空，登录态保留着。"
+            )
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "清不掉", str(e))
 
     def _about(self) -> None:
         QMessageBox.about(
@@ -385,5 +625,15 @@ class SettingsPage(QWidget):
             f"记录算法刷题过程的工作台。<br>"
             f"支持洛谷与 Codeforces。<br><br>"
             f'<a href="https://github.com/{cfg.GITHUB_OWNER}/{cfg.GITHUB_REPO}">'
-            f"GitHub 仓库</a>",
+            f"GitHub 仓库</a><br><br>"
+            f"许可：AGPL-3.0",
         )
+
+    # -- 刷新 ------------------------------------------------------------
+
+    def refresh(self) -> None:
+        self.cf_handle.setText(self.state.cf_handle)
+        self.luogu_uid.setText(self.state.luogu_uid)
+        self.client_id.setText(self.state.luogu_client_id)
+        self.c3vk.setText(self.state.luogu_c3vk)
+        self._refresh_luogu_status()

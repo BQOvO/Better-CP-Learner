@@ -58,9 +58,22 @@ def main() -> int:
     args.notes = notes
 
     version = read_version()
+
+    # 主推安装包。找不到再退回 zip（兼容老流程）。
+    setup_path = DIST / f"CPPLearner-{version}-windows-x64-setup.exe"
     zip_path = DIST / f"CPPLearner-{version}-windows-x64.zip"
-    if not zip_path.exists():
-        print(f"找不到发布包：{zip_path}")
+
+    if setup_path.exists():
+        package = setup_path
+        content_type = "application/vnd.microsoft.portable-executable"
+        is_setup = True
+    elif zip_path.exists():
+        package = zip_path
+        content_type = "application/zip"
+        is_setup = False
+        print("[提示] 没找到 setup.exe，退回上传 zip")
+    else:
+        print(f"找不到发布包：{setup_path.name} 或 {zip_path.name}")
         print("先跑 py scripts/build.py --release")
         return 1
 
@@ -94,13 +107,26 @@ def main() -> int:
         upload_url = rel["upload_url"].split("{")[0]
         rel_id = rel["id"]
     else:
+        inst_name = package.name
+        if is_setup:
+            howto = (
+                f"### 安装\n\n"
+                f"1. 下载下面的 `{inst_name}`\n"
+                f"2. 双击运行，按提示装完\n"
+                f"3. 开始菜单或桌面会出现「练题台」\n\n"
+                f"装到 `%LOCALAPPDATA%\\Programs\\Better CP Learner`，"
+                f"不需要管理员权限。卸载在「设置 → 应用」里找得到。\n"
+            )
+        else:
+            howto = (
+                f"### 安装\n\n"
+                f"1. 下载下面的 `{inst_name}`\n"
+                f"2. 解压到任意目录\n"
+                f"3. 双击 `CPPLearner.exe`\n"
+            )
         body = args.notes or (
             f"## 练题台 {version}\n\n"
-            f"首次发布。\n\n"
-            f"### 怎么用\n\n"
-            f"1. 下载下面的 `CPPLearner-{version}-windows-x64.zip`\n"
-            f"2. 解压到任意目录\n"
-            f"3. 双击 `CPPLearner.exe`\n\n"
+            f"{howto}\n"
             f"不用装 Python。第一次用先去「设置」填 CF 用户名、登录洛谷。\n"
         )
         payload = {
@@ -120,18 +146,18 @@ def main() -> int:
         print(f"Release 已创建：{rel.get('html_url', '')}")
 
     # 上传附件
-    url = f"{upload_url}?name={zip_path.name}"
-    size_mb = zip_path.stat().st_size / 1048576
-    print(f"上传 {zip_path.name}（{size_mb:.1f} MB）…")
-    with open(zip_path, "rb") as f:
+    url = f"{upload_url}?name={package.name}"
+    size_mb = package.stat().st_size / 1048576
+    print(f"上传 {package.name}（{size_mb:.1f} MB）…")
+    with open(package, "rb") as f:
         r = s.post(
             url,
             data=f,
             headers={
-                "Content-Type": "application/zip",
-                "Content-Length": str(zip_path.stat().st_size),
+                "Content-Type": content_type,
+                "Content-Length": str(package.stat().st_size),
             },
-            timeout=600,
+            timeout=900,
         )
     if r.status_code not in (200, 201):
         print(f"上传失败: {r.status_code} {r.text[:300]}")

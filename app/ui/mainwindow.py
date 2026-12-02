@@ -236,10 +236,13 @@ class Sidebar(QWidget):
         lay.addSpacing(3)
 
         b = NavButton("设置")
-        b.setCheckable(False)
+        # 必须跟上面那几个同组并参与互斥，否则切到设置页时
+        # 上面的「概览」还亮着，看着像没切过去
         b.clicked.connect(lambda: on_nav("设置"))
+        self.group.addButton(b)
         lay.addWidget(b)
         self.btn_settings = b
+        self.buttons["设置"] = b
 
     def set_current(self, name: str) -> None:
         for n, b in self.buttons.items():
@@ -252,6 +255,13 @@ class MainWindow(QMainWindow):
     def __init__(self, state: AppState) -> None:
         super().__init__()
         self.state = state
+
+        # 先按保存的主题把配色装上，再建界面，
+        # 否则会先闪一下浅色再变成深色
+        from app.ui import theme as theme_mod
+
+        theme_mod.set_theme(state.theme)
+
         self.setWindowTitle(f"{cfg.APP_NAME} · {cfg.APP_NAME_EN}")
         self.setWindowIcon(QIcon(make_logo_pixmap(64)))
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
@@ -270,12 +280,8 @@ class MainWindow(QMainWindow):
         shell = QWidget()
         shell.setObjectName("shell")
         self.setCentralWidget(shell)
-        shell.setStyleSheet(f"""
-            QWidget#shell {{
-                background: {P.bg};
-                border: 1px solid {P.line};
-            }}
-        """)
+        self._shell = shell
+
         root = QVBoxLayout(shell)
         root.setContentsMargins(1, 1, 1, 1)
         root.setSpacing(0)
@@ -292,7 +298,7 @@ class MainWindow(QMainWindow):
 
         content = QWidget()
         content.setObjectName("content")
-        content.setStyleSheet(f"QWidget#content {{ background: {P.bg}; }}")
+        self._content = content
         cv = QVBoxLayout(content)
         cv.setContentsMargins(20, 16, 22, 18)
         cv.setSpacing(12)
@@ -319,19 +325,66 @@ class MainWindow(QMainWindow):
         body.addWidget(content, 1)
         root.addLayout(body, 1)
 
-        self.setStyleSheet(STYLESHEET)
-
         self._pages: dict[str, QWidget] = {}
         self._tab_names = ["概览", "题单", "比赛", "弱点", "记录", "设置"]
+
+        self.apply_theme()
         self._build_pages()
+
+        # 主题一变就重设样式并重建页面（配色是编译进样式表的）
+        self.state.theme_changed.connect(self._on_theme_changed)
+        self.state.auto_sync_changed.connect(self._reschedule_auto_sync)
 
         self._init_tray()
         self._init_reminder()
 
         self._sync_timer = QTimer(self)
-        self._sync_timer.setInterval(30 * 60 * 1000)
+        self._reschedule_auto_sync()
         self._sync_timer.timeout.connect(self._auto_sync)
-        self._sync_timer.start()
+
+    # -- 主题 ------------------------------------------------------------
+
+    def apply_theme(self) -> None:
+        """把当前配色应用到整棵树。"""
+        from app.ui import theme as theme_mod
+
+        sheet = theme_mod.current_stylesheet()
+        self.setStyleSheet(sheet)
+        self._shell.setStyleSheet(f"""
+            QWidget#shell {{
+                background: {theme_mod.P.bg};
+                border: 1px solid {theme_mod.P.line};
+            }}
+        """)
+        self._content.setStyleSheet(
+            f"QWidget#content {{ background: {theme_mod.P.bg}; }}"
+        )
+        self.page_title.setStyleSheet(
+            f"color:{theme_mod.P.txt}; font-size:17px; font-weight:600;"
+        )
+
+    def _on_theme_changed(self, name: str) -> None:
+        """换主题：重设样式，然后把页面重建一遍。
+
+        页面里大量用了 f-string 把颜色写进样式，运行期不会跟着变，
+        所以重建最省事也最不容易出错。代价是切主题时有一瞬间的白屏，
+        页面不多，肉眼基本看不出来。
+        """
+        from app.ui import theme as theme_mod
+
+        theme_mod.set_theme(name)
+
+        # 清掉旧页面
+        while self.stack.count():
+            w = self.stack.widget(0)
+            self.stack.removeWidget(w)
+            w.setParent(None)
+            w.deleteLater()
+
+        self._pages.clear()
+        self.apply_theme()
+        self._build_pages()
+        self.refresh_header()
 
     # -- 窗口拖动与缩放 --------------------------------------------------
 
@@ -471,6 +524,15 @@ class MainWindow(QMainWindow):
         if hasattr(page, "refresh"):
             page.refresh()
 
+    def _reschedule_auto_sync(self) -> None:
+        """按设置里的间隔重设定时器。0 表示不自动同步。"""
+        minutes = self.state.auto_sync_minutes
+        if minutes <= 0:
+            self._sync_timer.stop()
+            return
+        self._sync_timer.setInterval(minutes * 60 * 1000)
+        self._sync_timer.start()
+
     def refresh_header(self) -> None:
         t = self.state.last_sync_time
         self.sidebar.sync_label.setText(f"上次同步\n{t}" if t else "还没同步过")
@@ -560,34 +622,62 @@ class MainWindow(QMainWindow):
             self.switch_to("设置")
             return
 
-        self._syncing = True
-        self.btn_sync.setEnabled(False)
-        self.btn_sync.setText("同步中…")
+        self._set_syncing(True)
 
         self._worker = SyncWorker(self.state)
         self._worker.progress.connect(self._on_progress)
-        self._worker.finished.connect(self._on_sync_done)
+        # 连 finished_ok，别连 finished——后者是 QThread 自带的空参信号，
+        # 连上去会报 "missing 2 required positional arguments"，
+        # 同步其实跑完了但界面上看不出结果，还每次都弹一个报错窗。
+        self._worker.finished_ok.connect(self._on_sync_done)
+        # 再挂一个无参的 finished 做兜底：万一 finished_ok 因为某种原因
+        # 没发出来（线程异常退出之类），按钮不能永远卡在「同步中」。
+        self._worker.finished.connect(self._on_sync_fallback)
         self._worker.start()
 
+    def _set_syncing(self, on: bool) -> None:
+        self._syncing = on
+        self.btn_sync.setEnabled(not on)
+        self.btn_sync.setText("同步中…" if on else "同步数据")
+
     def _on_progress(self, text: str, pct: int) -> None:
-        self.btn_sync.setText(text)
+        if getattr(self, "_syncing", False):
+            self.btn_sync.setText(text)
+
+    def _on_sync_fallback(self) -> None:
+        """线程结束了但没走正常收尾时的兜底。
+
+        QThread.finished 在线程 run() 返回后一定发。如果 _syncing 还是 True，
+        说明 finished_ok 没到达（信号没连上、槽里抛异常等），这里把状态恢复，
+        免得按钮永久禁用——那就是「同步只能点一次」的成因。
+        """
+        if getattr(self, "_syncing", False):
+            self._set_syncing(False)
+            QMessageBox.warning(
+                self, "同步异常结束",
+                "同步线程结束了，但没拿到结果。可能是网络中断或程序内部出错。\n"
+                "可以再点一次「同步数据」重试。",
+            )
 
     def _on_sync_done(self, ok: bool, msg: str) -> None:
-        self._syncing = False
-        self.btn_sync.setEnabled(True)
-        self.btn_sync.setText("同步数据")
+        try:
+            self._set_syncing(False)
 
-        if ok:
-            from datetime import datetime
+            if ok:
+                from datetime import datetime
 
-            self.state.last_sync_time = datetime.now().strftime("%m-%d %H:%M")
-            self.refresh_header()
-            self.state.data_changed.emit()
-            page = self.stack.currentWidget()
-            if hasattr(page, "refresh"):
-                page.refresh()
-        else:
-            QMessageBox.warning(self, "同步没成功", msg)
+                self.state.last_sync_time = datetime.now().strftime("%m-%d %H:%M")
+                self.refresh_header()
+                self.state.data_changed.emit()
+                page = self.stack.currentWidget()
+                if hasattr(page, "refresh"):
+                    page.refresh()
+            else:
+                QMessageBox.warning(self, "同步没成功", msg or "原因不明")
+        except Exception:  # noqa: BLE001
+            # 收尾出错不能把按钮留在禁用状态
+            self._set_syncing(False)
+            raise
 
     def _auto_sync(self) -> None:
         if getattr(self, "_syncing", False):
