@@ -801,3 +801,16 @@ class ImportLuoguDialog(QDialog):
         QMessageBox.information(self, "导入完成", msg)
         self._imported_tid = tid
         self.accept()
+
+
+    def restyle(self) -> None:
+        """换主题后重涂。"""
+        try:
+            if self._current_tid is not None and self.stack.currentIndex() == 1:
+                self._show_detail(self._current_tid)
+            else:
+                self._build_categories()
+                self._fill_wall()
+        except Exception as e:  # noqa: BLE001
+            import logging
+            logging.getLogger(__name__).warning("restyle failed: %s", e)

@@ -50,17 +50,13 @@ class SettingCard(QFrame):
         lay.setSpacing(0)
 
         head = QLabel(title)
-        head.setStyleSheet(
-            f"color:{P.txt}; font-size:14px; font-weight:600; background:transparent;"
-        )
+        head.setProperty("cls", "cardhead")
         lay.addWidget(head)
 
         if desc:
             d = QLabel(desc)
             d.setWordWrap(True)
-            d.setStyleSheet(
-                f"color:{P.dim}; font-size:11px; background:transparent;"
-            )
+            d.setProperty("cls", "carddesc")
             lay.addSpacing(4)
             lay.addWidget(d)
 
@@ -393,12 +389,8 @@ class SettingsPage(QWidget):
 
     def _on_scale(self, index: int) -> None:
         val = self.scale_combo.itemData(index) or "1.0"
-        self.state.store.set_setting("ui_scale", val)
-        QMessageBox.information(
-            self, "缩放已保存",
-            f"界面缩放设成 {self.scale_combo.currentText()}。\n\n"
-            f"这个值在下次启动时完全生效。"
-        )
+        # 走属性 setter，主窗口收到 scale_changed 会重建界面
+        self.state.ui_scale = float(val)
 
     def _on_anim(self, on: bool) -> None:
         self.state.store.set_setting("animations", "1" if on else "0")
@@ -637,3 +629,28 @@ class SettingsPage(QWidget):
         self.client_id.setText(self.state.luogu_client_id)
         self.c3vk.setText(self.state.luogu_c3vk)
         self._refresh_luogu_status()
+
+
+    def restyle(self) -> None:
+        """换主题后重涂。"""
+        try:
+            while self.lay.count():
+                it = self.lay.takeAt(0)
+                w = it.widget()
+                if w is not None:
+                    w.setParent(None)
+                    w.deleteLater()
+
+            self.lay.addWidget(self._build_appearance())
+            self.lay.addWidget(self._build_account())
+            self.lay.addWidget(self._build_luogu())
+            self.lay.addWidget(self._build_sync())
+            self.lay.addWidget(self._build_update())
+            self.lay.addWidget(self._build_data())
+            self.lay.addStretch(1)
+
+            from PySide6.QtCore import QCoreApplication, QEvent
+            QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        except Exception as e:  # noqa: BLE001
+            import logging
+            logging.getLogger(__name__).warning("restyle failed: %s", e)

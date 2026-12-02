@@ -33,6 +33,7 @@ class AppState(QObject):
     sync_finished = Signal(bool, str)  # (成功?, 说明)
     auto_sync_changed = Signal()     # 自动同步间隔改了
     theme_changed = Signal(str)      # 主题变了
+    scale_changed = Signal(float)    # 界面缩放变了
 
     def __init__(self, store: Store, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
@@ -55,6 +56,11 @@ class AppState(QObject):
             return float(self.store.get_setting("ui_scale", "1.0"))
         except ValueError:
             return 1.0
+
+    @ui_scale.setter
+    def ui_scale(self, v: float) -> None:
+        self.store.set_setting("ui_scale", str(v))
+        self.scale_changed.emit(v)
 
     @property
     def animations_on(self) -> bool:

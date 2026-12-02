@@ -412,3 +412,12 @@ class ContestsPage(QWidget):
             store.set_reminder(contest.oj, contest.contest_id, 30)
         self.refresh()
         return not has
+
+
+    def restyle(self) -> None:
+        """换主题后重涂。"""
+        try:
+            self.refresh()
+        except Exception as e:  # noqa: BLE001
+            import logging
+            logging.getLogger(__name__).warning("restyle failed: %s", e)

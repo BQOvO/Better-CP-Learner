@@ -28,7 +28,11 @@ from app.ui.theme import P
 
 
 class Card(QFrame):
-    """带左边一条渐变色竖线的卡片，跟原型一致。"""
+    """带左边一条渐变色竖线的卡片，跟原型一致。
+
+    外观走全局样式表（QFrame#card），不在这里 setStyleSheet，
+    否则换主题时卡片底色还是旧配色。
+    """
 
     def __init__(self, title: str = "", value: str = "",
                  note: str = "", note_color: str = "",
@@ -37,33 +41,23 @@ class Card(QFrame):
         super().__init__(parent)
         self._accent = accent or P.accent
         self.setObjectName("card")
-        self.setStyleSheet(f"""
-            QFrame#card {{
-                background: {P.panel};
-                border: 1px solid {P.line};
-                border-radius: 10px;
-            }}
-        """)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(17, 14, 16, 14)
         lay.setSpacing(0)
 
         self.lab = QLabel(title)
-        self.lab.setStyleSheet(f"color:{P.dim}; font-size:11px; border:none;")
+        self.lab.setProperty("cls", "dimtext")
         lay.addWidget(self.lab)
         lay.addSpacing(8)
 
         self.val = QLabel(value)
-        self.val.setStyleSheet(
-            f"color:{P.txt}; font-size:28px; font-weight:600; border:none;"
-        )
+        self.val.setProperty("cls", "cardvalue")
         lay.addWidget(self.val)
         lay.addSpacing(7)
 
         self.note = QLabel(note)
-        col = note_color or P.dim2
-        self.note.setStyleSheet(f"color:{col}; font-size:11px; border:none;")
+        self.note.setProperty("cls", "dimtext")
         lay.addWidget(self.note)
 
     def set_value(self, value: str) -> None:
@@ -71,9 +65,11 @@ class Card(QFrame):
 
     def set_note(self, note: str, color: str = "") -> None:
         self.note.setText(note)
-        self.note.setStyleSheet(
-            f"color:{color or P.dim2}; font-size:11px; border:none;"
-        )
+        if color:
+            # 只有需要动态颜色时才用 setStyleSheet
+            self.note.setStyleSheet(f"color:{color}; font-size:11px;")
+        else:
+            self.note.setStyleSheet("")
 
     def paintEvent(self, event) -> None:  # noqa: N802
         super().paintEvent(event)
@@ -223,27 +219,36 @@ class SectionTitle(QWidget):
 
 
 class Panel(QFrame):
-    """一个面板容器，统一圆角和内边距。"""
+    """一个面板容器，统一圆角和内边距。
+
+    外观走全局样式表（QFrame#panel），换主题时自动跟着变。
+    """
 
     def __init__(self, parent: Optional[QWidget] = None,
                  padding: int = 16) -> None:
         super().__init__(parent)
         self.setObjectName("panel")
-        self.setStyleSheet(f"""
-            QFrame#panel {{
-                background: {P.panel};
-                border: 1px solid {P.line};
-                border-radius: 10px;
-            }}
-        """)
         self.body = QVBoxLayout(self)
         self.body.setContentsMargins(padding, padding, padding, padding)
         self.body.setSpacing(12)
 
 
-def make_label(text: str, color: str = P.txt, size: int = 12,
+def make_label(text: str, color: str = "", size: int = 12,
                bold: bool = False) -> QLabel:
+    """建一个标签。
+
+    color 留空表示用全局样式表里的默认色（跟着主题走）；
+    只有需要动态颜色（比如通过率按比例变色）时才传。
+    """
     lab = QLabel(text)
-    weight = "600" if bold else "400"
-    lab.setStyleSheet(f"color:{color}; font-size:{size}px; font-weight:{weight};")
+    if color:
+        weight = "600" if bold else "400"
+        lab.setStyleSheet(
+            f"color:{color}; font-size:{size}px; font-weight:{weight};"
+        )
+    else:
+        weight = "600" if bold else "400"
+        lab.setStyleSheet(
+            f"color:{P.txt}; font-size:{size}px; font-weight:{weight};"
+        )
     return lab

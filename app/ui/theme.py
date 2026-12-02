@@ -442,6 +442,28 @@ QWidget[pane="plain"] {{
     background: transparent;
 }}
 
+/* 卡片与面板：走全局表，换主题自动跟着变 */
+QFrame#panel {{
+    background: {p.panel};
+    border: 1px solid {p.line};
+    border-radius: 10px;
+}}
+QFrame#card {{
+    background: {p.panel};
+    border: 1px solid {p.line};
+    border-radius: 10px;
+}}
+
+QLabel[cls="cardvalue"] {{
+    color: {p.txt}; font-size: 28px; font-weight: 600;
+}}
+QLabel[cls="cardhead"] {{
+    color: {p.txt}; font-size: 14px; font-weight: 600;
+}}
+QLabel[cls="carddesc"] {{
+    color: {p.dim}; font-size: 11px;
+}}
+
 /* 设置页的区块卡片 */
 QFrame#settingCard {{
     background: {p.panel};
@@ -466,7 +488,10 @@ def current_theme() -> str:
 
 
 def current_stylesheet() -> str:
-    return build_stylesheet(P)
+    """当前配色 + 当前缩放下的样式表。"""
+    from app.ui import scaling
+
+    return scaling.scaled_stylesheet(build_stylesheet, P)
 
 
 STYLESHEET = build_stylesheet(P)

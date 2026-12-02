@@ -49,6 +49,14 @@ class HeatmapWidget(QWidget):
         self._hover: Optional[tuple[date, int, int, int]] = None
         self._refresh_geometry()
 
+    def repaint_theme(self) -> None:
+        """换主题后强制重画。
+
+        set_data 只在数据变的时候才 update()，数据没变的话换了配色
+        也不会重画，格子还是旧颜色。这个方法用来显式触发。
+        """
+        self.update()
+
     def _refresh_geometry(self) -> None:
         self.setMinimumHeight(7 * (CELL + GAP))
         self.setMinimumWidth(self._weeks * (CELL + GAP))
@@ -100,6 +108,10 @@ class HeatmapWidget(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
+        # 先铺卡片底色。不铺的话控件会用系统默认浅灰，
+        # 深色主题下就成一块白板。
+        painter.fillRect(self.rect(), QColor(P.panel))
+
         start, grid = self._layout()
         colors = [P.heat0, P.heat1, P.heat2, P.heat3, P.heat4]
 
@@ -146,6 +158,10 @@ class HeatmapWidget(QWidget):
 
 class BarChart(QWidget):
     """每日投入柱状图。"""
+
+    def repaint_theme(self) -> None:
+        """换主题后强制重画。"""
+        self.update()
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -202,6 +218,10 @@ class BarChart(QWidget):
 
 class LineChart(QWidget):
     """折线图，用来画 CF rating。"""
+
+    def repaint_theme(self) -> None:
+        """换主题后强制重画。"""
+        self.update()
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)

@@ -11,11 +11,14 @@
 #
 # 你应该已经随本项目收到了 GNU Affero 通用公共许可证的副本。
 # 如果没有，见 <https://www.gnu.org/licenses/>。
-"""弱点页：雷达图 + 排行榜 + 明细。
+"""能力画像页。
 
-雷达图的维度不固定，有几个知识点就画几边形。
-默认展示通过率最低的若干个——那些正是「瘪下去」的方向。
-可以切换成展示全部，或者只看题量最多的那几个。
+上半是六维雷达：稳定度、精准度、坚持度、速度、广度、持续性。
+这些不是「知识点掌握度」，而是从提交行为里算出来的做事风格。
+
+下半分两块：
+  - 各维得分和解释（点一行看细节）
+  - 按知识点统计的通过率（这块才是「哪类题总挂」）
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from PySide6.QtWidgets import (
     QComboBox, QFrame, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget,
 )
 
+from app.core.abilities import AbilityScore, compute_abilities
 from app.ui.state import AppState
 from app.ui.theme import P
 from app.ui.widgets.charts import ProgressRow
@@ -39,11 +43,7 @@ from app.ui.widgets.radar import RadarChart
 
 
 class _StubProblem:
-    """题库里没有这道题时，用一个占位对象顶上。
-
-    弱点页的明细列表只关心 oj / local_id / title / difficulty，
-    没必要为了渲染一行去构造完整的 Problem。
-    """
+    """题库里没有这道题时的占位。"""
 
     __slots__ = ("pid", "oj", "local_id", "title", "difficulty")
 
@@ -57,12 +57,14 @@ class _StubProblem:
         self.difficulty = ""
 
 
-class WeaknessPage(QWidget):
+class AbilitiesPage(QWidget):
+    """能力画像。"""
+
     def __init__(self, state: AppState, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.state = state
+        self._abilities: list[AbilityScore] = []
         self._ranked: list[tuple[str, int, int, list]] = []
-        self._dim_mode = "最弱的 8 个"
         self._current_tag: Optional[str] = None
 
         scroll = QScrollArea(self)
@@ -82,58 +84,58 @@ class WeaknessPage(QWidget):
         self.summary = Panel()
         self.lay.addWidget(self.summary)
 
-        # 雷达图区
+        # -- 雷达 --
         radar_panel = Panel()
-        head = QHBoxLayout()
-        head.setSpacing(9)
-        head.addWidget(SectionTitle("弱点雷达", "越靠内越弱"))
-
-        self.dim_combo = QComboBox()
-        self.dim_combo.addItems([
-            "最弱的 8 个", "最弱的 12 个", "全部知识点", "题量最多的 8 个",
-        ])
-        self.dim_combo.currentTextChanged.connect(self._on_dim_change)
-        head.addWidget(self.dim_combo)
-        radar_panel.body.addLayout(head)
-
+        radar_panel.body.addWidget(
+            SectionTitle("能力画像", "六维，越靠外越强")
+        )
         self.radar = RadarChart()
+        self.radar.setMinimumHeight(400)
         radar_panel.body.addWidget(self.radar)
 
         self.radar_note = QLabel("")
         self.radar_note.setWordWrap(True)
-        self.radar_note.setStyleSheet(f"color:{P.dim2}; font-size:10px;")
+        self.radar_note.setStyleSheet(
+            f"color:{P.dim2}; font-size:10px;"
+        )
         radar_panel.body.addWidget(self.radar_note)
         self.lay.addWidget(radar_panel)
 
-        # 排行 + 明细
+        # -- 六维明细 --
+        detail_panel = Panel()
+        detail_panel.body.addWidget(SectionTitle("各维得分", "鼠标移到条上看解释"))
+        self.ability_box = QVBoxLayout()
+        self.ability_box.setSpacing(3)
+        detail_panel.body.addLayout(self.ability_box)
+        detail_panel.body.addStretch(1)
+        self.lay.addWidget(detail_panel)
+
+        # -- 知识点通过率 --
         row = QHBoxLayout()
         row.setSpacing(11)
 
         self.rank_panel = Panel()
         self.rank_panel.body.addWidget(
-            SectionTitle("按通过率排", "点一个看具体题目"))
+            SectionTitle("按知识点看", "这块才是哪类题总挂"))
         self.rank_box = QVBoxLayout()
         self.rank_box.setSpacing(3)
         self.rank_panel.body.addLayout(self.rank_box)
         self.rank_panel.body.addStretch(1)
         row.addWidget(self.rank_panel, 1)
 
-        self.detail_panel = Panel()
-        self.detail_head = SectionTitle("这个知识点的题")
-        self.detail_panel.body.addWidget(self.detail_head)
+        self.detail_panel2 = Panel()
+        self.detail_panel2.body.addWidget(SectionTitle("这个知识点的题"))
         self.detail_box = QVBoxLayout()
         self.detail_box.setSpacing(0)
-        self.detail_panel.body.addLayout(self.detail_box)
+        self.detail_panel2.body.addLayout(self.detail_box)
 
-        # 题目列表用虚拟化控件，几百道题也只画看得见的十几行
         self.detail_list = ProblemListView(
-            on_open=self.state.open_problem, parent=self.detail_panel
+            on_open=self.state.open_problem, parent=self.detail_panel2
         )
         self.detail_list.setVisible(False)
-        self.detail_panel.body.addWidget(self.detail_list)
-
-        self.detail_panel.body.addStretch(1)
-        row.addWidget(self.detail_panel, 1)
+        self.detail_panel2.body.addWidget(self.detail_list)
+        self.detail_panel2.body.addStretch(1)
+        row.addWidget(self.detail_panel2, 1)
 
         self.lay.addLayout(row)
         self.lay.addStretch(1)
@@ -150,17 +152,94 @@ class WeaknessPage(QWidget):
             self.summary.body.addWidget(make_label(
                 "还没有提交记录，先去「设置」填账号，点右上角同步。", P.dim2, 12))
             self.radar.set_data([])
-            self._fill_rank([])
-            self._fill_detail_empty("—")
+            clear_layout(self.ability_box)
+            clear_layout(self.rank_box)
             return
 
         pids = {s.pid for s in subs}
         probs = store.get_problems(pids)
-        ac_pids = {s.pid for s in subs if s.verdict == "AC"}
+        tags_by_pid = {pid: (probs[pid].tags if pid in probs else [])
+                       for pid in pids}
 
+        # 汇总条
+        ac_pids = {s.pid for s in subs if s.verdict == "AC"}
+        total = len(pids)
+        ac = len(ac_pids)
+        ac_times = sum(1 for s in subs if s.verdict == "AC")
+        items = [
+            ("做过的题", f"{total}", P.txt),
+            ("过了的", f"{ac}", P.ok),
+            ("总提交", f"{len(subs)}", P.txt),
+            ("AC 次数", f"{ac_times}", P.ok),
+            ("通过率", f"{ac / total * 100:.0f}%" if total else "0%", P.txt),
+        ]
+        self._build_summary(items)
+
+        # 六维
+        self._abilities = compute_abilities(subs, tags_by_pid)
+        self.radar.set_data([
+            (a.name, a.value, 0) for a in self._abilities
+        ])
+        self._fill_abilities()
+
+        weakest = min(self._abilities, key=lambda a: a.value)
+        self.radar_note.setText(
+            f"这六个维度是从你的提交记录里算的，不是知识点掌握度。"
+            f"最弱的是「{weakest.name}」：{weakest.detail}"
+        )
+
+        # 知识点
+        self._build_tags(subs, probs, ac_pids)
+
+    def _build_summary(self, items) -> None:
+        row = QHBoxLayout()
+        row.setSpacing(0)
+        for i, (k, v, color) in enumerate(items):
+            cell = QWidget()
+            cell.setStyleSheet("background: transparent;")
+            cv = QVBoxLayout(cell)
+            cv.setContentsMargins(17, 11, 17, 11)
+            cv.setSpacing(5)
+            kl = QLabel(k)
+            kl.setStyleSheet(f"color:{P.dim2}; font-size:10.5px;")
+            cv.addWidget(kl)
+            vl = QLabel(v)
+            vl.setStyleSheet(
+                f"color:{color}; font-size:18px; font-weight:600;")
+            cv.addWidget(vl)
+            row.addWidget(cell, 1)
+            if i < len(items) - 1:
+                sep = QFrame()
+                sep.setFixedWidth(1)
+                sep.setStyleSheet(f"background:{P.line2}; border:none;")
+                row.addWidget(sep)
+        self.summary.body.addLayout(row)
+
+    def _fill_abilities(self) -> None:
+        clear_layout(self.ability_box)
+
+        for a in self._abilities:
+            if a.value < 0.4:
+                c1, c2 = "#ef8a8a", P.bad
+            elif a.value < 0.6:
+                c1, c2 = "#f3c060", P.warn
+            elif a.value < 0.8:
+                c1, c2 = "#a8d97a", "#65a30d"
+            else:
+                c1, c2 = "#86d9a8", P.ok
+
+            row = ProgressRow(a.name, a.value, f"{a.value * 100:.0f}%", c1, c2)
+            row.setFixedHeight(28)
+            row.setToolTip(f"{a.name}\n{a.detail}")
+            self.ability_box.addWidget(row)
+            self.ability_box.addSpacing(2)
+
+    # -- 知识点 ----------------------------------------------------------
+
+    def _build_tags(self, subs, probs, ac_pids) -> None:
         buckets: dict[str, list[tuple[str, bool]]] = {}
         untagged = 0
-        for pid in pids:
+        for pid in {s.pid for s in subs}:
             p = probs.get(pid)
             ok = pid in ac_pids
             if not p or not p.tags:
@@ -169,17 +248,13 @@ class WeaknessPage(QWidget):
             for tag in p.tags:
                 buckets.setdefault(tag, []).append((pid, ok))
 
-        self._build_summary(pids, ac_pids, untagged)
-
         ranked = []
         for tag, rows in buckets.items():
-            # 至少一道题就能上榜——只有一道也说明这个方向偏弱
             ok_n = sum(1 for _, o in rows if o)
             ranked.append((tag, ok_n, len(rows), rows))
         ranked.sort(key=lambda x: (x[1] / x[2], -x[2]))
         self._ranked = ranked
 
-        self._update_radar()
         self._fill_rank(ranked)
 
         if ranked:
@@ -188,97 +263,23 @@ class WeaknessPage(QWidget):
             } else ranked[0][0]
             self._current_tag = keep
             target = next(r for r in ranked if r[0] == keep)
-            self._fill_detail(target[0], target[3])
+            self._fill_tag_detail(target[0], target[3])
         else:
-            self._fill_detail_empty(
-                "同一类题至少做过两道，才排得出通过率。\n多刷几道就有了。")
-
-    def _build_summary(self, pids: set[str], ac_pids: set[str],
-                       untagged: int) -> None:
-        stat_row = QHBoxLayout()
-        stat_row.setSpacing(0)
-        total = len(pids)
-        ac = len(ac_pids)
-        items = [
-            ("做过的题", f"{total}", P.txt),
-            ("已经过了", f"{ac}", P.ok),
-            ("还没过", f"{total - ac}", P.bad),
-            ("通过率", f"{ac / total * 100:.0f}%" if total else "0%", P.txt),
-            ("能分类的", f"{total - untagged}", P.dim),
-        ]
-        for i, (k, v, color) in enumerate(items):
-            cell = QWidget()
-            cv = QVBoxLayout(cell)
-            cv.setContentsMargins(17, 11, 17, 11)
-            cv.setSpacing(5)
-            kl = QLabel(k)
-            kl.setStyleSheet(f"color:{P.dim2}; font-size:10.5px; border:none;")
-            cv.addWidget(kl)
-            vl = QLabel(v)
-            vl.setStyleSheet(
-                f"color:{color}; font-size:18px; font-weight:600; border:none;")
-            cv.addWidget(vl)
-            stat_row.addWidget(cell, 1)
-            if i < len(items) - 1:
-                sep = QFrame()
-                sep.setFixedWidth(1)
-                sep.setStyleSheet(f"background:{P.line2}; border:none;")
-                stat_row.addWidget(sep)
-        self.summary.body.addLayout(stat_row)
+            clear_layout(self.detail_box)
+            self.detail_box.addWidget(make_label(
+                "题目标签还没抓到。洛谷题目的标签要逐题抓，"
+                "同步时会慢慢补上。", P.dim2, 11))
 
         if untagged:
-            self.summary.body.addWidget(make_label(
-                f"有 {untagged} 道题没有标签（多半是洛谷没登录，或者题库没补全）。"
-                f"这些不进雷达图。", P.dim2, 10))
-
-    # -- 雷达图 ----------------------------------------------------------
-
-    def _on_dim_change(self, text: str) -> None:
-        self._dim_mode = text
-        self._update_radar()
-
-    def _update_radar(self) -> None:
-        ranked = self._ranked
-        if not ranked:
-            self.radar.set_data([])
-            self.radar_note.setText("")
-            return
-
-        mode = self._dim_mode
-        if mode == "全部知识点":
-            items = ranked
-        elif mode == "题量最多的 8 个":
-            items = sorted(ranked, key=lambda x: -x[2])[:8]
-        elif mode == "最弱的 12 个":
-            items = ranked[:12]
-        else:
-            items = ranked[:8]
-
-        data = [(tag, ok_n / total, total) for tag, ok_n, total, _ in items]
-        self.radar.set_data(data)
-        n_total = len(ranked)
-
-        weakest = data[0] if data else None
-        note = f"这一圈是 {len(data)} 个知识点。"
-        if weakest:
-            note += (
-                f"最瘪的是「{weakest[0]}」，通过率 {weakest[1] * 100:.0f}%，"
-                f"{weakest[2]} 道题。"
-            )
-        if n_total < 3:
-            note += "　知识点少于 3 个画不成多边形，多刷几类题就出来了。"
-        elif len(ranked) > len(data):
-            note += f"　还有 {len(ranked) - len(data)} 个没画进来，上面可以切换。"
-        self.radar_note.setText(note)
-
-    # -- 排行 ------------------------------------------------------------
+            self.rank_panel.body.addWidget(make_label(
+                f"{untagged} 道题还没有标签，不进统计。", P.dim2, 10))
 
     def _fill_rank(self, ranked) -> None:
         clear_layout(self.rank_box)
 
         if not ranked:
             self.rank_box.addWidget(make_label(
-                "同一个知识点至少做过两道题，才排得出通过率。", P.dim2, 11))
+                "同一类题至少做过一道才排得出来。", P.dim2, 11))
             return
 
         for tag, ok_n, total, rows in ranked[:14]:
@@ -291,6 +292,7 @@ class WeaknessPage(QWidget):
                 c1, c2 = "#86d9a8", P.ok
 
             row = ProgressRow(tag, ratio, f"{ratio * 100:.0f}%", c1, c2)
+            row.setFixedHeight(28)
             row.setToolTip(f"{tag}：{total} 道题，过了 {ok_n} 道")
             row.setCursor(Qt.PointingHandCursor)
             row.mouseReleaseEvent = (  # type: ignore[method-assign]
@@ -300,15 +302,14 @@ class WeaknessPage(QWidget):
 
     def _select_tag(self, tag: str, rows) -> None:
         self._current_tag = tag
-        self._fill_detail(tag, rows)
+        self._fill_tag_detail(tag, rows)
 
-    def _fill_detail(self, tag: str, rows) -> None:
+    def _fill_tag_detail(self, tag: str, rows) -> None:
         store = self.state.store
         pids = [pid for pid, _ in rows]
         probs = store.get_problems(pids)
         latest = store.last_verdict_map(pids)
 
-        # 标题行用真控件（就一行，无所谓），题目列表走虚拟化
         clear_layout(self.detail_box)
 
         head = QLabel(f"{tag}　{len(rows)} 道")
@@ -317,15 +318,23 @@ class WeaknessPage(QWidget):
         self.detail_box.addWidget(head)
 
         ordered = sorted(rows, key=lambda x: (x[1], x[0]))
-        problem_objs = []
+        objs = []
         for pid, _ok in ordered:
             p = probs.get(pid)
-            problem_objs.append(p if p else _StubProblem(pid))
+            objs.append(p if p else _StubProblem(pid))
 
-        self.detail_list.set_problems(problem_objs, verdicts=latest)
+        self.detail_list.set_problems(objs, verdicts=latest)
 
-    def _fill_detail_empty(self, msg: str) -> None:
-        clear_layout(self.detail_box)
-        self.detail_box.addWidget(make_label(msg, P.dim2, 11))
+    # -- 换主题 ----------------------------------------------------------
 
+    def restyle(self) -> None:
+        """换主题后重涂。"""
+        try:
+            self.refresh()
+        except Exception as e:  # noqa: BLE001
+            import logging
 
+            logging.getLogger(__name__).warning("restyle failed: %s", e)
+            return
+        if hasattr(self.radar, "repaint_theme"):
+            self.radar.repaint_theme()
