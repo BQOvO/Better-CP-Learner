@@ -129,6 +129,7 @@ class SettingsPage(QWidget):
         self.lay.addWidget(self._build_sync())
         self.lay.addWidget(self._build_update())
         self.lay.addWidget(self._build_data())
+        self.lay.addWidget(self._build_antivirus())
         self.lay.addStretch(1)
 
     # -- 外观 ------------------------------------------------------------
@@ -161,7 +162,7 @@ class SettingsPage(QWidget):
         self.scale_combo.setFixedWidth(120)
         self.scale_combo.currentIndexChanged.connect(self._on_scale)
 
-        row2 = SettingRow("界面缩放", "字太小看不清就把整体放大，重启后完全生效")
+        row2 = SettingRow("界面缩放", "改完立刻生效，字太小看不清就放大一点")
         row2.right.addWidget(self.scale_combo)
         card.body.addWidget(row2)
 
@@ -177,6 +178,21 @@ class SettingsPage(QWidget):
         )
         row3.right.addWidget(self.anim_check)
         card.body.addWidget(row3)
+
+        # 分屏做题
+        self.split_check = QCheckBox()
+        self.split_check.setChecked(
+            self.state.store.get_setting("split_view", "1") == "1"
+        )
+        self.split_check.toggled.connect(self._on_split)
+
+        row4 = SettingRow(
+            "分屏做题",
+            "点开题目时，练题台缩到左半边、浏览器摆右半边。"
+            "关掉就只是普通地在浏览器里打开",
+        )
+        row4.right.addWidget(self.split_check)
+        card.body.addWidget(row4)
 
         return card
 
@@ -399,6 +415,9 @@ class SettingsPage(QWidget):
 
     def _on_anim(self, on: bool) -> None:
         self.state.store.set_setting("animations", "1" if on else "0")
+
+    def _on_split(self, on: bool) -> None:
+        self.state.store.set_setting("split_view", "1" if on else "0")
 
     # -- 账号回调 --------------------------------------------------------
 
@@ -645,6 +664,58 @@ class SettingsPage(QWidget):
         if r == QMessageBox.Yes:
             QApplication.quit()
 
+    # -- 杀软 ------------------------------------------------------------
+
+    def _build_antivirus(self) -> SettingCard:
+        card = SettingCard(
+            "安全软件",
+            "内置浏览器会拉起一个 QtWebEngineProcess.exe 子进程，它没有代码签名，"
+            "火绒这类国产杀软会拦它、弹窗要「通行密钥」。加进信任区就不拦了。",
+        )
+
+        row = SettingRow("检查与加白", "能自动加的会直接加，加不了的给你步骤")
+        btn = QPushButton("检测并处理")
+        btn.setObjectName("primary")
+        btn.clicked.connect(self._handle_antivirus)
+        row.right.addWidget(btn)
+        card.body.addWidget(row)
+
+        self.av_result = QLabel("")
+        self.av_result.setWordWrap(True)
+        self.av_result.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.av_result.setStyleSheet(
+            f"color:{P.dim}; font-size:11px; line-height:170%;"
+        )
+        self.av_result.setVisible(False)
+        card.body.addWidget(self.av_result)
+
+        return card
+
+    def _handle_antivirus(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        from app.core.antivirus import build_report
+
+        self.av_result.setText("正在检测…")
+        self.av_result.setVisible(True)
+        QApplication.processEvents()
+
+        report = build_report()
+        self.av_result.setText(report)
+        self.av_result.setStyleSheet(
+            f"color:{P.txt}; font-size:11px; line-height:170%;"
+        )
+
+        # 顺手把程序目录复制到剪贴板，方便用户粘贴到火绒里
+        try:
+            from PySide6.QtWidgets import QApplication as QA
+
+            from app.core.antivirus import app_dir
+
+            QA.clipboard().setText(str(app_dir()))
+        except Exception:  # noqa: BLE001
+            pass
+
     # -- 数据回调 --------------------------------------------------------
 
     def _clear_browser_cache(self) -> None:
@@ -699,6 +770,7 @@ class SettingsPage(QWidget):
             self.lay.addWidget(self._build_sync())
             self.lay.addWidget(self._build_update())
             self.lay.addWidget(self._build_data())
+            self.lay.addWidget(self._build_antivirus())
             self.lay.addStretch(1)
 
             from PySide6.QtCore import QCoreApplication, QEvent

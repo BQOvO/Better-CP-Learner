@@ -108,7 +108,7 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
-    // 装完把版本号写一份到安装目录，方便排查
+    { 装完把版本号写一份到安装目录，方便排查 }
     SaveStringToFile(
       ExpandConstant('{app}\version.txt'),
       '{#AppVersion}' + #13#10,
@@ -120,12 +120,16 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   AppDir: String;
+  ResCode: Integer;
 begin
   if CurUninstallStep = usPostUninstall then
   begin
     AppDir := ExpandConstant('{app}');
-    // 目录要是空了就一起删掉，别留一个空文件夹碍眼
+
+    { PyInstaller 的 _internal 目录有几百个文件，Inno 的 }
+    { [UninstallDelete] 对深层子目录不一定删得干净，这里再强删一次。 }
     if DirExists(AppDir) then
-      RemoveDir(AppDir);
+      Exec(ExpandConstant('{cmd}'), '/c rmdir /s /q "' + AppDir + '"',
+           '', SW_HIDE, ewWaitUntilTerminated, ResCode);
   end;
 end;
