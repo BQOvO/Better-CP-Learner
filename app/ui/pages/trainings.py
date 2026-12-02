@@ -129,11 +129,13 @@ class ProblemRow(QFrame):
     """详情页里的一行题目。"""
 
     clicked = Signal(str, str)  # (oj, local_id)
+    note_clicked = Signal(str)  # pid
 
     def __init__(self, item, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._oj = item.oj
         self._lid = item.local_id
+        self._pid = item.pid
         self.setCursor(Qt.PointingHandCursor)
         self.setObjectName("problemRow")
         self.setStyleSheet(f"""
@@ -159,6 +161,18 @@ class ProblemRow(QFrame):
         name.setStyleSheet(f"color:{P.txt}; font-size:12.5px; border:none;")
         info.addWidget(name)
 
+        # 有思路就显示一行摘要——不然记了跟没记一样，看不见
+        note = (item.note or "").strip()
+        if note:
+            one_line = " ".join(note.split())
+            if len(one_line) > 60:
+                one_line = one_line[:60] + "…"
+            nt = QLabel(f"✎ {one_line}")
+            nt.setStyleSheet(
+                f"color:{P.accent}; font-size:10.5px; border:none;")
+            nt.setWordWrap(False)
+            info.addWidget(nt)
+
         sub = QHBoxLayout()
         sub.setSpacing(7)
         sub.addWidget(OjChip(item.oj))
@@ -178,6 +192,22 @@ class ProblemRow(QFrame):
         diff.setFixedWidth(74)
         diff.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         lay.addWidget(diff)
+
+        # 记思路按钮：不抢「点行打开题目」的主交互
+        self._note_btn = QPushButton("✎")
+        self._note_btn.setToolTip("记/改这道题的思路")
+        self._note_btn.setCursor(Qt.PointingHandCursor)
+        self._note_btn.setFixedSize(24, 24)
+        self._note_btn.setStyleSheet(f"""
+            QPushButton {{
+                border: none; background: transparent;
+                color: {P.dim2}; font-size: 13px; border-radius: 5px;
+            }}
+            QPushButton:hover {{ background: {P.accent_bg}; color: {P.accent}; }}
+        """)
+        self._note_btn.clicked.connect(
+            lambda: self.note_clicked.emit(self._pid))
+        lay.addWidget(self._note_btn)
 
         self._hover_arrow = QLabel("")
         self._hover_arrow.setStyleSheet(f"color:{P.accent}; font-size:13px; border:none;")
@@ -608,15 +638,63 @@ class TrainingsPage(QWidget):
             for it in items_list:
                 row = ProblemRow(it)
                 row.clicked.connect(self.state.open_problem)
+                row.note_clicked.connect(
+                    lambda pid, t=training_id: self._edit_note(t, pid))
                 list_panel.body.addWidget(row)
             list_panel.body.setSpacing(0)
             self.detail_lay.addWidget(list_panel)
 
-            tip = QLabel("状态取自最后一次提交，跟着同步自动更新。点任意一行在浏览器打开题目。")
+            tip = QLabel(
+                "状态取自最后一次提交，跟着同步和浏览器推送自动更新。"
+                "点任意一行在浏览器打开题目，点右边的 ✎ 记思路。"
+            )
             tip.setStyleSheet(f"color:{P.dim2}; font-size:10px;")
             self.detail_lay.addWidget(tip)
 
         self.detail_lay.addStretch(1)
+
+    def _edit_note(self, training_id: int, pid: str) -> None:
+        """记/改一道题的思路。"""
+        from PySide6.QtWidgets import QDialog, QDialogButtonBox, QTextEdit
+
+        cur = self.state.store.get_problem_note(pid)
+        p = self.state.store.get_problem(pid)
+        name = p.title if p else pid
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"思路 · {name}")
+        dlg.resize(560, 340)
+        v = QVBoxLayout(dlg)
+        v.setContentsMargins(16, 14, 16, 14)
+        v.setSpacing(10)
+
+        hint = QLabel("记下这题的关键点：为什么这么想、卡在哪、下次怎么想起来。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color:{P.dim2}; font-size:11px;")
+        v.addWidget(hint)
+
+        box = QTextEdit()
+        box.setPlainText(cur)
+        box.setPlaceholderText("例：这题关键是先把下标按二进制拆开…")
+        box.setStyleSheet(
+            f"background:{P.panel2}; border:1px solid {P.line};"
+            f"border-radius:7px; padding:8px; font-size:12.5px;"
+        )
+        v.addWidget(box, 1)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        btns.button(QDialogButtonBox.Save).setText("保存")
+        btns.button(QDialogButtonBox.Cancel).setText("取消")
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        v.addWidget(btns)
+
+        if dlg.exec() == QDialog.Accepted:
+            self.state.store.set_training_item_note(
+                training_id, pid, box.toPlainText().strip())
+            # 重新画一遍，摘要立刻能看到
+            if getattr(self, "_current_tid", None) is not None:
+                self._show_detail(self._current_tid)
 
 
 

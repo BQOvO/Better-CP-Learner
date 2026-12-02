@@ -71,12 +71,21 @@ def browser_data_dir() -> Path:
 
 
 def resource_path(relative: str) -> Path:
-    """取打包进来的资源（图标等）。"""
+    """取打包进来的资源（图标、油猴脚本等）。
+
+    打包后从 _MEIPASS 找（spec 里 datas 的落点就是那里）。源码模式下
+    两个地方都试：先看 app/ 里（原来的约定），再看仓库根
+    （userscript/ 这种放在根上的)。
+    """
     if is_frozen():
         base = Path(getattr(sys, "_MEIPASS", app_root()))
-    else:
-        base = Path(__file__).resolve().parent
-    return base / relative
+        return base / relative
+
+    app_dir = Path(__file__).resolve().parent
+    cand = app_dir / relative
+    if cand.exists():
+        return cand
+    return app_dir.parent / relative
 
 
 # ---------------------------------------------------------------------------

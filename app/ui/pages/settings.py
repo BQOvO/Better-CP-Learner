@@ -126,6 +126,7 @@ class SettingsPage(QWidget):
         self.lay.addWidget(self._build_appearance())
         self.lay.addWidget(self._build_account())
         self.lay.addWidget(self._build_luogu())
+        self.lay.addWidget(self._build_bridge())
         self.lay.addWidget(self._build_sync())
         self.lay.addWidget(self._build_update())
         self.lay.addWidget(self._build_data())
@@ -849,6 +850,197 @@ class SettingsPage(QWidget):
             f"许可：AGPL-3.0",
         )
 
+    # -- 浏览器推送 ------------------------------------------------------
+
+    def _build_bridge(self) -> SettingCard:
+        card = SettingCard(
+            "浏览器推送",
+            "在自己平常用的浏览器里做题，装一个脚本，AC 了自动推给练题台。"
+            "这条路不用登录、不用内嵌浏览器，也不用等同步。",
+        )
+
+        self.bridge_status = QLabel("")
+        self.bridge_status.setWordWrap(True)
+        self.bridge_status.setStyleSheet(
+            "font-size:12px; background:transparent;")
+        card.body.addWidget(self.bridge_status)
+
+        # 端口 + token 两行，各带复制
+        row = SettingRow(
+            "本机地址",
+            "脚本往这个地址发数据。只监听本机，外面连不进来",
+        )
+        self.bridge_addr = QLineEdit()
+        self.bridge_addr.setReadOnly(True)
+        self.bridge_addr.setFixedWidth(230)
+        row.right.addWidget(self.bridge_addr)
+
+        btn_copy_addr = QPushButton("复制")
+        btn_copy_addr.clicked.connect(
+            lambda: self._copy(self.bridge_addr.text(), "地址"))
+        row.right.addWidget(btn_copy_addr)
+        card.body.addWidget(row)
+
+        tok_row = SettingRow(
+            "Token",
+            "相当于口令。别的网页就算知道端口，没有它也推不进来",
+        )
+        self.bridge_token = QLineEdit()
+        self.bridge_token.setReadOnly(True)
+        self.bridge_token.setEchoMode(QLineEdit.Password)
+        self.bridge_token.setFixedWidth(230)
+        tok_row.right.addWidget(self.bridge_token)
+
+        btn_copy_tok = QPushButton("复制")
+        btn_copy_tok.clicked.connect(
+            lambda: self._copy(self.bridge_token.text(), "Token"))
+        tok_row.right.addWidget(btn_copy_tok)
+
+        btn_new_tok = QPushButton("换一个")
+        btn_new_tok.setToolTip("换完记得去脚本里更新，否则推不进来")
+        btn_new_tok.clicked.connect(self._regen_token)
+        tok_row.right.addWidget(btn_new_tok)
+        card.body.addWidget(tok_row)
+
+        # 开关 + 装脚本
+        ops = QWidget()
+        ops.setStyleSheet("background: transparent;")
+        oh = QHBoxLayout(ops)
+        oh.setContentsMargins(0, 8, 0, 0)
+        oh.setSpacing(9)
+
+        self.bridge_check = QCheckBox("开着")
+        self.bridge_check.setChecked(
+            self.state.store.get_setting("bridge_enabled", "1") == "1")
+        self.bridge_check.toggled.connect(self._toggle_bridge)
+        oh.addWidget(self.bridge_check)
+
+        btn_script = QPushButton("保存脚本文件")
+        btn_script.setToolTip("存成 .user.js，拖进油猴就能装")
+        btn_script.clicked.connect(self._save_userscript)
+        oh.addWidget(btn_script)
+
+        btn_howto = QPushButton("怎么装")
+        btn_howto.clicked.connect(self._bridge_howto)
+        oh.addWidget(btn_howto)
+
+        oh.addStretch(1)
+        card.body.addWidget(ops)
+
+        self._refresh_bridge()
+        return card
+
+    def _refresh_bridge(self) -> None:
+        br = getattr(self.state, "bridge", None)
+        running = bool(br and br.running)
+        port = br.port if running else self.state.store.get_setting(
+            "bridge_port", "23334")
+        token = self.state.store.get_setting("bridge_token", "")
+
+        self.bridge_addr.setText(f"http://127.0.0.1:{port}")
+        self.bridge_token.setText(token)
+
+        if running:
+            self.bridge_status.setText(
+                f'<span style="color:{P.ok}; font-weight:600;">'
+                f'● 正在接收</span><br>'
+                f'<span style="color:{P.dim2}; font-size:10.5px;">'
+                f'装好脚本之后，在浏览器里做题就会自动推过来</span>'
+            )
+        else:
+            self.bridge_status.setText(
+                f'<span style="color:{P.dim2}; font-weight:600;">'
+                f'○ 没开着</span><br>'
+                f'<span style="color:{P.dim2}; font-size:10.5px;">'
+                f'勾上下面那个「开着」，脚本才能连上来</span>'
+            )
+
+    def _toggle_bridge(self, on: bool) -> None:
+        self.state.store.set_setting("bridge_enabled", "1" if on else "0")
+        br = getattr(self.state, "bridge", None)
+        if br is None:
+            self._refresh_bridge()
+            return
+        if on:
+            ok, info = br.start()
+            if not ok:
+                QMessageBox.warning(
+                    self, "起不来",
+                    f"本地端口开不了：{info}\n\n"
+                    f"可能是被别的程序占了，或者杀软拦了。"
+                )
+            else:
+                self.state.store.set_setting("bridge_port", str(br.port))
+        else:
+            br.stop()
+        self._refresh_bridge()
+
+    def _regen_token(self) -> None:
+        from app.core.bridge import BridgeServer
+
+        if QMessageBox.question(
+            self, "换一个 Token",
+            "换完之后脚本里的旧 Token 就失效了，得去更新一下。\n\n继续？"
+        ) != QMessageBox.Yes:
+            return
+        tok = BridgeServer.new_token()
+        self.state.store.set_setting("bridge_token", tok)
+        br = getattr(self.state, "bridge", None)
+        if br is not None:
+            br.set_token(tok)
+        self._refresh_bridge()
+        QMessageBox.information(self, "换好了", "去脚本菜单里更新 Token。")
+
+    def _copy(self, text: str, what: str) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        QApplication.clipboard().setText(text)
+        self._toast(f"{what}已复制")
+
+    def _toast(self, msg: str) -> None:
+        self.copied_hint = QLabel(msg)
+        # 简单做法：直接弹个气泡，别引额外控件
+        QMessageBox.information(self, "好了", msg)
+
+    def _save_userscript(self) -> None:
+        from PySide6.QtWidgets import QFileDialog
+
+        src = cfg.resource_path("userscript/cpl-push.user.js")
+        if not src.is_file():
+            src = cfg.app_root() / "userscript" / "cpl-push.user.js"
+        default = str(cfg.data_dir() / "cpl-push.user.js")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "保存脚本", default, "油猴脚本 (*.user.js)")
+        if not path:
+            return
+        try:
+            if src.is_file():
+                data = src.read_bytes()
+            else:
+                data = b"// \xe6\x89\xbe\xe4\xb8\x8d\xe5\x88\xb0\xe8\x84\x9a\xe6\x9c\xac"
+            with open(path, "wb") as f:
+                f.write(data)
+            QMessageBox.information(
+                self, "存好了",
+                f"存到：\n{path}\n\n"
+                f"拖进 Edge 的扩展页就能装。装之前先在脚本菜单里"
+                f"把地址和 Token 填上。"
+            )
+        except OSError as e:
+            QMessageBox.warning(self, "存不了", str(e))
+
+    def _bridge_howto(self) -> None:
+        port = self.state.store.get_setting("bridge_port", "23334")
+        QMessageBox.information(
+            self, "怎么装",
+            "1. 装 Tampermonkey 或 Violentmonkey 扩展\n"
+            "2. 点上面的「保存脚本文件」，把 .user.js 拖进浏览器\n"
+            "3. 装好后在脚本菜单里点「设置端口 / Token」\n"
+            f"   端口填 {port}，Token 从这里复制\n"
+            f"4. 去洛谷打开一道题，右下角会出现「练题台」小方块\n\n"
+            f"连上了小圆点是绿的，连不上是红的。"
+        )
+
     # -- 刷新 ------------------------------------------------------------
 
     def refresh(self) -> None:
@@ -859,6 +1051,7 @@ class SettingsPage(QWidget):
         self.c3vk.setText(self.state.luogu_c3vk)
         self._refresh_cf_status()
         self._refresh_luogu_status()
+        self._refresh_bridge()
 
     def restyle(self) -> None:
         """换主题后重涂。"""
@@ -873,6 +1066,7 @@ class SettingsPage(QWidget):
             self.lay.addWidget(self._build_appearance())
             self.lay.addWidget(self._build_account())
             self.lay.addWidget(self._build_luogu())
+            self.lay.addWidget(self._build_bridge())
             self.lay.addWidget(self._build_sync())
             self.lay.addWidget(self._build_update())
             self.lay.addWidget(self._build_data())
