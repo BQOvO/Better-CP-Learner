@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 
 from app.ui.state import AppState
 from app.ui.theme import P
+from app.ui.widgets.layoututil import clear_layout
 from app.ui.widgets.common import (
     HLine, OjChip, Panel, SectionTitle, VerdictBadge, make_label,
 )
@@ -97,10 +98,7 @@ class RecordsPage(QWidget):
         self._refresh_list()
 
     def _refresh_list(self) -> None:
-        while self.list_lay.count():
-            it = self.list_lay.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
+        clear_layout(self.list_lay)
 
         store = self.state.store
         subs = store.get_submissions()
@@ -154,7 +152,7 @@ class RecordsPage(QWidget):
             for s in day_subs:
                 row = QWidget()
                 row.setCursor(Qt.PointingHandCursor)
-                row.setStyleSheet("QWidget:hover { background: #212b38; }")
+                row.setStyleSheet(f"QWidget:hover {{ background: {P.panel2}; }}")
                 h = QHBoxLayout(row)
                 h.setContentsMargins(10, 8, 10, 8)
                 h.setSpacing(10)

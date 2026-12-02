@@ -1,4 +1,4 @@
-﻿# Copyright (C) 2026 BQ
+# Copyright (C) 2026 BQ
 #
 # 本文件是「练题台 · Better CP Learner」的一部分。
 #
@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 from app.core.timeest import estimate_sessions, streak_days
 from app.ui.state import AppState
 from app.ui.theme import P
+from app.ui.widgets.layoututil import clear_layout
 from app.ui.widgets.charts import BarChart, HeatmapWidget, LineChart
 from app.ui.widgets.common import Card, HLine, Panel, SectionTitle, make_label
 
@@ -258,11 +259,9 @@ class OverviewPage(QWidget):
             f'</div>'
         )
 
+
     def _fill_weak(self) -> None:
-        while self.weak_box.count():
-            item = self.weak_box.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+        clear_layout(self.weak_box)
 
         stats = self._tag_stats()
         if not stats:
@@ -274,14 +273,15 @@ class OverviewPage(QWidget):
         for name, (ac, total) in stats[:6]:
             ratio = ac / total if total else 0
             if ratio < 0.5:
-                c1, c2 = P.bad, "#ff8f6b"
+                c1, c2 = "#ef8a8a", P.bad
             elif ratio < 0.7:
-                c1, c2 = P.warn, "#ffd166"
+                c1, c2 = "#f3c060", P.warn
             else:
-                c1, c2 = "#7ad9a0", P.ok
-            self.weak_box.addWidget(
-                ProgressRow(name, ratio, f"{ratio * 100:.0f}%", c1, c2)
-            )
+                c1, c2 = "#86d9a8", P.ok
+            row = ProgressRow(name, ratio, f"{ratio * 100:.0f}%", c1, c2)
+            row.setFixedHeight(28)
+            self.weak_box.addWidget(row)
+            self.weak_box.addSpacing(2)
 
     def _tag_stats(self) -> list[tuple[str, tuple[int, int]]]:
         """按标签算通过率：该标签下 AC 过的题数 / 总题数。"""
@@ -310,10 +310,7 @@ class OverviewPage(QWidget):
         return out
 
     def _fill_recent(self) -> None:
-        while self.recent_box.count():
-            item = self.recent_box.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+        clear_layout(self.recent_box)
 
         subs = self.state.recent_submissions(8)
         if not subs:

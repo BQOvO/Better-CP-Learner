@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 from app.core.models import Contest
 from app.ui.state import AppState
 from app.ui.theme import P
+from app.ui.widgets.layoututil import clear_layout
 from app.ui.widgets.common import HLine, Panel, SectionTitle, make_label
 
 
@@ -59,14 +60,20 @@ class ContestRow(QFrame):
             if (start_dt - datetime.now(tz=start_dt.tzinfo)).total_seconds() < 86400:
                 border_left = f"border-left: 3px solid {P.warn};"
 
+        # 用对象名精确匹配，别用裸 QFrame——
+        # 裸选择器会把这个行里的所有子 QFrame 也一起染白加边框
+        self.setObjectName("contestRow")
         self.setStyleSheet(f"""
-            QFrame {{
+            QFrame#contestRow {{
                 background: {P.panel};
                 border: 1px solid {P.line};
                 border-radius: 9px;
                 {border_left}
             }}
-            QFrame:hover {{ background: {P.panel3}; border-color: #3a4d63; }}
+            QFrame#contestRow:hover {{
+                background: {P.panel2};
+                border-color: #c7d4e6;
+            }}
         """)
         self.setMinimumHeight(66)
 
@@ -87,14 +94,17 @@ class ContestRow(QFrame):
         tb = QWidget()
         tb.setLayout(timebox)
         tb.setFixedWidth(64)
-        tb.setStyleSheet("border:none;")
+        tb.setStyleSheet("background:transparent; border:none;")
         lay.addWidget(tb)
 
         # 信息
         info = QVBoxLayout()
         info.setSpacing(5)
         title = QLabel(contest.name)
-        title.setStyleSheet(f"color:{P.txt}; font-size:13px; border:none;")
+        title.setStyleSheet(
+            f"color:{P.txt}; font-size:13px; background:transparent;"
+        )
+        title.setTextInteractionFlags(Qt.NoTextInteraction)
         title.setWordWrap(False)
         info.addWidget(title)
 
@@ -119,7 +129,7 @@ class ContestRow(QFrame):
         if contest.rated:
             r = QLabel("Rated")
             r.setStyleSheet(
-                f"background:rgba(255,180,84,.13); color:{P.warn}; font-size:9.5px;"
+                f"background:{P.warn_bg}; color:{P.warn}; font-size:9.5px;"
                 f"padding:1.5px 7px; border-radius:3px;"
             )
             pills.addWidget(r)
@@ -127,7 +137,7 @@ class ContestRow(QFrame):
         if status == "live":
             lv = QLabel("进行中")
             lv.setStyleSheet(
-                f"background:rgba(61,220,151,.16); color:{P.ok}; font-size:9.5px;"
+                f"background:{P.ok_bg}; color:{P.ok}; font-size:9.5px;"
                 f"padding:1.5px 7px; border-radius:3px;"
             )
             pills.addWidget(lv)
@@ -159,21 +169,23 @@ class ContestRow(QFrame):
         btn_box.setSpacing(6)
         btn_box.addStretch(1)
 
-        remind = QPushButton("铃")
-        remind.setFixedSize(27, 27)
+        result = on_remind(contest, check_only=True)
+        remind = QPushButton("🔔" if result else "🔕")
+        remind.setFixedSize(30, 26)
         remind.setCursor(Qt.PointingHandCursor)
-        reminders = on_remind(contest, check_only=True)
-        if reminders:
+        remind.setToolTip("已设置提醒，再点取消" if result else "到点提醒我")
+        if result:
             remind.setStyleSheet(
-                f"background:rgba(79,195,247,.13); border:1px solid {P.accent};"
+                f"background:{P.accent_bg}; border:1px solid {P.accent};"
                 f"color:{P.accent}; border-radius:6px; font-size:12px;"
+                f"padding:0px;"
             )
         else:
             remind.setStyleSheet(
-                f"background:{P.panel2}; border:1px solid {P.line};"
+                f"background:{P.panel}; border:1px solid {P.line};"
                 f"color:{P.dim2}; border-radius:6px; font-size:12px;"
+                f"padding:0px;"
             )
-        remind.setToolTip("提醒我")
         remind.clicked.connect(lambda: on_remind(contest))
         btn_box.addWidget(remind)
 
@@ -181,7 +193,7 @@ class ContestRow(QFrame):
         rb = QWidget()
         rb.setLayout(rem)
         rb.setFixedWidth(112)
-        rb.setStyleSheet("border:none;")
+        rb.setStyleSheet("background:transparent; border:none;")
         lay.addWidget(rb)
 
         self.mouseReleaseEvent = (  # type: ignore[method-assign]
@@ -241,13 +253,7 @@ class ContestsPage(QWidget):
         self._build_list(contests)
 
     def _build_hero(self) -> None:
-        while self.hero.body.count():
-            it = self.hero.body.takeAt(0)
-            w = it.widget()
-            if w:
-                w.deleteLater()
-            elif it.layout():
-                self._clear(it.layout())
+        clear_layout(self.hero.body)
 
         if not self._next:
             self.hero.body.addWidget(make_label(
@@ -263,7 +269,12 @@ class ContestsPage(QWidget):
         left = QVBoxLayout()
         left.setSpacing(7)
 
-        kicker = QLabel("进行中 · " + ("洛谷" if c.oj == "luogu" else "Codeforces"))
+        oj_name = "洛谷" if c.oj == "luogu" else "Codeforces"
+        if status == "live":
+            kicker_text = f"正在进行 · {oj_name}"
+        else:
+            kicker_text = f"下一场 · {oj_name}"
+        kicker = QLabel(kicker_text)
         kicker.setStyleSheet(
             f"color:{P.ok if status == 'live' else P.accent};"
             f"font-size:11px; letter-spacing:1.2px;"
@@ -326,13 +337,7 @@ class ContestsPage(QWidget):
             self._cd_label.setText(fmt_remaining(c.end_time - now))
 
     def _build_list(self, contests: list[Contest]) -> None:
-        while self.list_box.count():
-            it = self.list_box.takeAt(0)
-            w = it.widget()
-            if w:
-                w.deleteLater()
-            elif it.layout():
-                self._clear(it.layout())
+        clear_layout(self.list_box)
 
         if not contests:
             self.list_box.addWidget(make_label(
@@ -375,15 +380,7 @@ class ContestsPage(QWidget):
                                  lambda x: self.state.open_url(x.url))
                 self.list_box.addWidget(row)
 
-    @staticmethod
-    def _clear(layout) -> None:
-        while layout.count():
-            it = layout.takeAt(0)
-            w = it.widget()
-            if w:
-                w.deleteLater()
-            elif it.layout():
-                ContestsPage._clear(it.layout())
+
 
     # -- 提醒 ------------------------------------------------------------
 

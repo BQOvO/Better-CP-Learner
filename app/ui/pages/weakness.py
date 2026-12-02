@@ -33,6 +33,7 @@ from app.ui.widgets.charts import ProgressRow
 from app.ui.widgets.common import (
     HLine, OjChip, Panel, SectionTitle, VerdictBadge, make_label,
 )
+from app.ui.widgets.layoututil import clear_layout
 from app.ui.widgets.radar import RadarChart
 
 
@@ -114,7 +115,7 @@ class WeaknessPage(QWidget):
         store = self.state.store
         subs = store.get_submissions()
 
-        self._clear_layout(self.summary.body)
+        clear_layout(self.summary.body)
 
         if not subs:
             self.summary.body.addWidget(make_label(
@@ -244,10 +245,7 @@ class WeaknessPage(QWidget):
     # -- 排行 ------------------------------------------------------------
 
     def _fill_rank(self, ranked) -> None:
-        while self.rank_box.count():
-            it = self.rank_box.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
+        clear_layout(self.rank_box)
 
         if not ranked:
             self.rank_box.addWidget(make_label(
@@ -257,11 +255,11 @@ class WeaknessPage(QWidget):
         for tag, ok_n, total, rows in ranked[:14]:
             ratio = ok_n / total
             if ratio < 0.5:
-                c1, c2 = P.bad, "#ff8f6b"
+                c1, c2 = "#ef8a8a", P.bad
             elif ratio < 0.7:
-                c1, c2 = P.warn, "#ffd166"
+                c1, c2 = "#f3c060", P.warn
             else:
-                c1, c2 = "#7ad9a0", P.ok
+                c1, c2 = "#86d9a8", P.ok
 
             row = ProgressRow(tag, ratio, f"{ratio * 100:.0f}%", c1, c2)
             row.setToolTip(f"{tag}：{total} 道题，过了 {ok_n} 道")
@@ -281,10 +279,7 @@ class WeaknessPage(QWidget):
         probs = store.get_problems(pids)
         latest = store.last_verdict_map(pids)
 
-        while self.detail_box.count():
-            it = self.detail_box.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
+        clear_layout(self.detail_box)
 
         head = QLabel(f"{tag}　{len(rows)} 道")
         head.setStyleSheet(
@@ -322,18 +317,7 @@ class WeaknessPage(QWidget):
             self.detail_box.addWidget(HLine())
 
     def _fill_detail_empty(self, msg: str) -> None:
-        while self.detail_box.count():
-            it = self.detail_box.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
+        clear_layout(self.detail_box)
         self.detail_box.addWidget(make_label(msg, P.dim2, 11))
 
-    @staticmethod
-    def _clear_layout(layout) -> None:
-        while layout.count():
-            it = layout.takeAt(0)
-            w = it.widget()
-            if w:
-                w.deleteLater()
-            elif it.layout():
-                WeaknessPage._clear_layout(it.layout())
+

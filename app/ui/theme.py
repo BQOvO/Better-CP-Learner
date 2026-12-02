@@ -1,4 +1,4 @@
-﻿# Copyright (C) 2026 BQ
+# Copyright (C) 2026 BQ
 #
 # 本文件是「练题台 · Better CP Learner」的一部分。
 #
@@ -13,7 +13,8 @@
 # 如果没有，见 <https://www.gnu.org/licenses/>。
 """配色与样式。
 
-深色主题，跟 DSH 保持一致。所有颜色集中在这里，改主题只改这一处。
+浅色主题，走简约路线：白底、灰线、一点蓝色做强调。
+所有颜色集中在这里，改主题只改这一处。
 """
 
 from __future__ import annotations
@@ -23,30 +24,44 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class Palette:
-    bg: str = "#0f1319"
-    panel: str = "#161c24"
-    panel2: str = "#1c2430"
-    panel3: str = "#212b38"
-    line: str = "#26303d"
-    line2: str = "#1e2732"
-    txt: str = "#e6edf5"
-    dim: str = "#7d8b9c"
-    dim2: str = "#556273"
-    accent: str = "#4fc3f7"
-    accent2: str = "#7c5cff"
-    ok: str = "#3ddc97"
-    warn: str = "#ffb454"
-    bad: str = "#ff6b6b"
-    re: str = "#c78cf0"
-    luogu: str = "#2f9bdc"
-    cf: str = "#e0674b"
+    # 底与面
+    bg: str = "#f7f8fa"          # 页面底色，比纯白低一档，不刺眼
+    panel: str = "#ffffff"       # 卡片
+    panel2: str = "#f2f4f7"      # 次级面板、输入框
+    panel3: str = "#e9edf2"      # hover、轨道
+    line: str = "#e3e7ee"        # 边框
+    line2: str = "#eef1f5"       # 更淡的分隔线
 
-    # 热力图五档
-    heat0: str = "#1a222c"
-    heat1: str = "#1e4d5c"
-    heat2: str = "#2a8a9e"
-    heat3: str = "#3fb8ce"
-    heat4: str = "#6ee0f0"
+    # 字
+    txt: str = "#1f2937"         # 主文字
+    dim: str = "#6b7280"         # 次要
+    dim2: str = "#9aa3b0"        # 最淡
+
+    # 强调色
+    accent: str = "#2563eb"
+    accent2: str = "#7c3aed"
+    accent_bg: str = "#eef4ff"
+
+    # 语义色
+    ok: str = "#16a34a"
+    ok_bg: str = "#e9f8ef"
+    warn: str = "#d97706"
+    warn_bg: str = "#fef5e7"
+    bad: str = "#dc2626"
+    bad_bg: str = "#fdecec"
+    re: str = "#7c3aed"
+    re_bg: str = "#f3edfe"
+
+    # 两个 OJ
+    luogu: str = "#0d9488"
+    cf: str = "#ea580c"
+
+    # 热力图五档（浅色：从底板灰到深蓝，前两档要能看出区别）
+    heat0: str = "#e8ecf1"
+    heat1: str = "#b9d4f7"
+    heat2: str = "#7faeee"
+    heat3: str = "#4a86df"
+    heat4: str = "#2563eb"
 
 
 P = Palette()
@@ -62,6 +77,35 @@ QWidget {{
     font-size: 13px;
 }}
 
+/* 文字类控件一律透明，否则白卡片里会透出页面底色，看着像块补丁 */
+QLabel {{
+    background: transparent;
+}}
+QCheckBox {{
+    background: transparent;
+}}
+
+/* 裸 QWidget 当容器时也会继承页面底色，贴在白卡片上就是一块灰。
+   统一给透明，需要底色的地方（卡片、面板）各自用 #objectName 明确指定。 */
+QWidget#plainPane {{
+    background: transparent;
+}}
+QWidget#plainPane > QWidget {{
+    background: transparent;
+}}
+
+/* 滚动区：视口和内部容器都保持页面底色，别叠出一层灰 */
+QScrollArea {{
+    background: {P.bg};
+    border: none;
+}}
+QScrollArea > QWidget > QWidget {{
+    background: {P.bg};
+}}
+QAbstractScrollArea::viewport {{
+    background: {P.bg};
+}}
+
 QScrollArea, QScrollArea > QWidget > QWidget {{
     background: transparent;
     border: none;
@@ -73,11 +117,11 @@ QScrollBar:vertical {{
     margin: 0;
 }}
 QScrollBar::handle:vertical {{
-    background: {P.panel3};
+    background: #d3d9e2;
     border-radius: 4px;
     min-height: 30px;
 }}
-QScrollBar::handle:vertical:hover {{ background: {P.dim2}; }}
+QScrollBar::handle:vertical:hover {{ background: #b9c2cf; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: none; }}
 
@@ -86,16 +130,16 @@ QScrollBar:horizontal {{
     height: 9px;
 }}
 QScrollBar::handle:horizontal {{
-    background: {P.panel3};
+    background: #d3d9e2;
     border-radius: 4px;
     min-width: 30px;
 }}
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; }}
 
 QPushButton {{
-    background: {P.panel2};
+    background: {P.panel};
     border: 1px solid {P.line};
-    border-radius: 7px;
+    border-radius: 6px;
     padding: 6px 14px;
     color: {P.txt};
     font-size: 12px;
@@ -104,26 +148,36 @@ QPushButton:hover {{
     border-color: {P.accent};
     color: {P.accent};
 }}
-QPushButton:pressed {{ background: {P.panel3}; }}
+QPushButton:pressed {{ background: {P.panel2}; }}
 QPushButton:disabled {{
     color: {P.dim2};
     border-color: {P.line2};
+    background: {P.panel};
 }}
 QPushButton#primary {{
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-        stop:0 #2a6b8a, stop:1 #3a4d9e);
-    border-color: #3a7b9e;
+    background: {P.accent};
+    border-color: {P.accent};
+    color: #ffffff;
 }}
-QPushButton#primary:hover {{ color: #fff; border-color: {P.accent}; }}
+QPushButton#primary:hover {{
+    background: #1d4ed8;
+    border-color: #1d4ed8;
+    color: #ffffff;
+}}
+QPushButton#primary:disabled {{
+    background: #c7d6f5;
+    border-color: #c7d6f5;
+    color: #ffffff;
+}}
 
 QLineEdit, QTextEdit, QPlainTextEdit {{
     background: {P.panel};
     border: 1px solid {P.line};
-    border-radius: 7px;
+    border-radius: 6px;
     padding: 7px 11px;
     color: {P.txt};
-    selection-background-color: {P.accent};
-    selection-color: #0b0f14;
+    selection-background-color: #cfe0ff;
+    selection-color: {P.txt};
 }}
 QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus {{
     border-color: {P.accent};
@@ -132,16 +186,17 @@ QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus {{
 QComboBox {{
     background: {P.panel};
     border: 1px solid {P.line};
-    border-radius: 7px;
+    border-radius: 6px;
     padding: 6px 11px;
     color: {P.txt};
 }}
 QComboBox:hover {{ border-color: {P.accent}; }}
 QComboBox::drop-down {{ border: none; width: 20px; }}
 QComboBox QAbstractItemView {{
-    background: {P.panel2};
+    background: {P.panel};
     border: 1px solid {P.line};
-    selection-background-color: {P.panel3};
+    selection-background-color: {P.accent_bg};
+    selection-color: {P.accent};
     color: {P.txt};
     outline: none;
 }}
@@ -149,7 +204,7 @@ QComboBox QAbstractItemView {{
 QCheckBox {{ spacing: 7px; }}
 QCheckBox::indicator {{
     width: 15px; height: 15px;
-    border: 1px solid {P.line};
+    border: 1px solid #cdd5e0;
     border-radius: 4px;
     background: {P.panel};
 }}
@@ -166,32 +221,31 @@ QProgressBar {{
     text-align: center;
 }}
 QProgressBar::chunk {{
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-        stop:0 {P.ok}, stop:1 #7ad9a0);
+    background: {P.ok};
     border-radius: 3px;
 }}
 
 QToolTip {{
-    background: {P.panel2};
-    color: {P.txt};
-    border: 1px solid {P.line};
+    background: #2b3444;
+    color: #ffffff;
+    border: none;
     padding: 5px 8px;
     border-radius: 5px;
 }}
 
 QMenu {{
-    background: {P.panel2};
+    background: {P.panel};
     border: 1px solid {P.line};
-    border-radius: 7px;
+    border-radius: 6px;
     padding: 5px;
 }}
 QMenu::item {{
     padding: 7px 24px 7px 14px;
-    border-radius: 5px;
+    border-radius: 4px;
 }}
-QMenu::item:selected {{ background: {P.panel3}; }}
+QMenu::item:selected {{ background: {P.accent_bg}; color: {P.accent}; }}
 QMenu::separator {{
-    height: 1px; background: {P.line2}; margin: 5px 8px;
+    height: 1px; background: {P.line}; margin: 5px 8px;
 }}
 
 QSplitter::handle {{ background: transparent; }}
@@ -205,12 +259,14 @@ QListWidget {{
 }}
 QListWidget::item {{
     padding: 8px 9px;
-    border-radius: 6px;
+    border-radius: 5px;
     margin-bottom: 1px;
 }}
 QListWidget::item:hover {{ background: {P.panel2}; }}
 QListWidget::item:selected {{
-    background: rgba(79,195,247,.13);
+    background: {P.accent_bg};
     color: {P.accent};
 }}
+
+QMessageBox {{ background: {P.panel}; }}
 """
