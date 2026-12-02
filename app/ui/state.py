@@ -159,10 +159,43 @@ class AppState(QObject):
         """把验证结论抹掉，回到「没验过」。换凭据、退出登录时用。"""
         self.store.set_setting("luogu_verified", "")
 
+    def verify_luogu_with(self, cookies: dict[str, str],
+                          uid: str = "") -> tuple[bool, str, object]:
+        """拿一份**还没入库**的凭据去洛谷试，不动现有设置。
+
+        登录窗刚拿到 cookie 时用这个：先验，验过了再决定要不要存。
+        免得登不上也把票存下来，界面从此一直喊「凭据已失效」。
+
+        返回 (是否有效, 说明, LuoguSource)。第三个用来顺手取 last_c3vk。
+        """
+        from app.sources.luogu import LuoguSource
+
+        src = LuoguSource(uid, cookies)
+        if not src.has_auth():
+            return False, "没拿到登录凭据", src
+        try:
+            ok, msg = src.check_login()
+        except Exception as e:  # noqa: BLE001
+            return False, f"验证时出错：{e}", src
+        return ok, msg, src
+
+    def commit_luogu(self, cookies: dict[str, str], src=None) -> None:
+        """把验过的凭据存下来。"""
+        cid = cookies.get("__client_id", "")
+        if cid:
+            self.luogu_client_id = cid
+        c3 = cookies.get("C3VK", "")
+        if getattr(src, "last_c3vk", ""):
+            c3 = src.last_c3vk
+        if c3:
+            self.luogu_c3vk = c3
+        self.luogu_stored_uid = (cookies.get("_uid") or "").strip()
+
     def verify_luogu(self) -> tuple[bool, str]:
         """真的去洛谷验一次登录态。
 
-        返回 (是否有效, 说明)。会顺便把结果记下来。
+        返回 (是否有效, 说明)。会顺便把结果记下来，也把这次实际用上的
+        C3VK 存回去——洛谷每轮请求都会换，存着旧的等于下次白撞一堵墙。
         """
         from app.sources.luogu import LuoguSource
 
@@ -177,12 +210,35 @@ class AppState(QObject):
             self.set_luogu_verified(False)
             return False, f"验证时出错：{e}"
 
+        if src.last_c3vk and src.last_c3vk != self.luogu_c3vk:
+            self.luogu_c3vk = src.last_c3vk
+        if src.last_uid:
+            self.luogu_stored_uid = src.last_uid
+
         self.set_luogu_verified(ok)
         if ok and not self.luogu_uid:
-            uid = src.whoami()
+            uid = src.last_uid or src.whoami()
             if uid:
                 self.luogu_uid = uid
         return ok, msg
+
+    @property
+    def luogu_stored_uid(self) -> str:
+        """凭据里带的 `_uid`。游客票是 "0"，登录后是真实 uid。
+
+        这个值不去网络上问，纯看存下来的东西，用来在界面上把
+        「游客票」和「真凭据」区分开。
+        """
+        return (self.store.get_setting("luogu_uid_cookie", "") or "").strip()
+
+    @luogu_stored_uid.setter
+    def luogu_stored_uid(self, v: str) -> None:
+        self.store.set_setting("luogu_uid_cookie", (v or "").strip())
+
+    @property
+    def luogu_is_guest(self) -> bool:
+        """存下来的凭据是不是游客票。"""
+        return self.has_luogu_auth and self.luogu_stored_uid == "0"
 
     @property
     def last_sync_time(self) -> str:

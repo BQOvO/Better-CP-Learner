@@ -57,6 +57,8 @@ class Syncer:
 
     def __init__(self, store: Store) -> None:
         self.store = store
+        # sync_luogu 跑完后，这里放着这次实际在用的 C3VK
+        self.last_luogu_c3vk = ""
 
     # -- CF ---------------------------------------------------------------
 
@@ -136,11 +138,20 @@ class Syncer:
                    pages: int = 30) -> SyncResult:
         result = SyncResult()
         src = LuoguSource(uid, cookies)
+        # 同步时洛谷会换好几轮 C3VK，把最后在用的记下来，调用方可以存回去
+        self.last_luogu_c3vk = ""
 
         if not src.has_auth():
             result.errors.append(
                 "洛谷还没登录。去「设置」页点「登录洛谷」，"
                 "在弹出来的窗口里登录一次。"
+            )
+            return result
+
+        if src.is_guest():
+            result.errors.append(
+                "洛谷这边存的是一份游客凭据，拿不到任何提交记录。\n"
+                "去「设置」页点「登录 / 重新登录」，真登一次就好。"
             )
             return result
 
@@ -157,7 +168,9 @@ class Syncer:
             return result
 
         if not src.uid:
-            src.uid = src.whoami() or uid
+            src.uid = src.last_uid or src.whoami() or uid
+
+        self.last_luogu_c3vk = src.last_c3vk
 
         if progress:
             progress("正在拉洛谷提交记录…", 25)

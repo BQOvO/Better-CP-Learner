@@ -69,6 +69,11 @@ class SyncWorker(QThread):
                 if r.luogu_submissions:
                     bits.append(f"洛谷 {r.luogu_submissions} 条")
                 errors.extend(r.errors)
+                # 同步过程里洛谷又换过几轮 C3VK，把最后在用的那个存回去。
+                # 不然库里那份永远是上一轮的，下次冷启动第一请求就白撞。
+                c3 = getattr(syncer, "last_luogu_c3vk", "")
+                if c3 and c3 != self.state.luogu_c3vk:
+                    self.state.luogu_c3vk = c3
 
             self._emit("正在刷新题单状态…", 96)
             for t in store.list_trainings():
