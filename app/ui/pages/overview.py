@@ -215,13 +215,18 @@ class OverviewPage(QWidget):
         self._fill_today(today_key, day_counts)
 
         # 每日投入（近 28 天）
+        # 不能每个日期都把 subs 从头扫一遍——5000 条提交 × 28 天就是
+        # 十四万次 datetime 转换。先一次性按天分桶，再查表。
+        by_day: dict[str, list[int]] = {}
+        for s in subs:
+            key = datetime.fromtimestamp(s.submitted_at).strftime("%Y-%m-%d")
+            by_day.setdefault(key, []).append(s.submitted_at)
+
         bars: list[tuple[str, float]] = []
         for i in range(27, -1, -1):
-            d = today - timedelta(days=i)
-            key = d.strftime("%Y-%m-%d")
-            ts = [s.submitted_at for s in subs
-                  if datetime.fromtimestamp(s.submitted_at).strftime("%Y-%m-%d") == key]
-            mins = sum(s.minutes for s in estimate_sessions(ts)) if ts else 0.0
+            key = (today - timedelta(days=i)).strftime("%Y-%m-%d")
+            ts = by_day.get(key, ())
+            mins = sum(x.minutes for x in estimate_sessions(ts)) if ts else 0.0
             bars.append((key, mins / 60.0))
         self.bars.set_data(bars)
 
@@ -243,9 +248,15 @@ class OverviewPage(QWidget):
         self._fill_recent()
 
     def _fill_today(self, today_key: str, day_counts: dict[str, int]) -> None:
+        # 只查今天这一天的提交，别把全部记录再捞一遍
         store = self.state.store
-        subs = [s for s in store.get_submissions()
-                if datetime.fromtimestamp(s.submitted_at).strftime("%Y-%m-%d") == today_key]
+        today_subs = store.get_submissions(since=int(
+            datetime.strptime(today_key, "%Y-%m-%d").timestamp()
+        ))
+        subs = [
+            s for s in today_subs
+            if datetime.fromtimestamp(s.submitted_at).strftime("%Y-%m-%d") == today_key
+        ]
         ac = sum(1 for s in subs if s.verdict == "AC")
         bad = len(subs) - ac
         ts = [s.submitted_at for s in subs]

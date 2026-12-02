@@ -52,29 +52,16 @@ class ContestRow(QFrame):
         status = contest.status_at()
 
         self.setCursor(Qt.PointingHandCursor)
-        border_left = ""
+
+        # 外观全部交给全局样式表，靠属性区分状态。
+        # 逐行 setStyleSheet 会触发 Qt 重新解析整张表，几十行叠起来很贵。
+        self.setObjectName("contestRow")
         if status == "live":
-            border_left = f"border-left: 3px solid {P.ok};"
+            self.setProperty("live", "true")
         elif status == "upcoming":
             start_dt = contest.start_dt
             if (start_dt - datetime.now(tz=start_dt.tzinfo)).total_seconds() < 86400:
-                border_left = f"border-left: 3px solid {P.warn};"
-
-        # 用对象名精确匹配，别用裸 QFrame——
-        # 裸选择器会把这个行里的所有子 QFrame 也一起染白加边框
-        self.setObjectName("contestRow")
-        self.setStyleSheet(f"""
-            QFrame#contestRow {{
-                background: {P.panel};
-                border: 1px solid {P.line};
-                border-radius: 9px;
-                {border_left}
-            }}
-            QFrame#contestRow:hover {{
-                background: {P.panel2};
-                border-color: #c7d4e6;
-            }}
-        """)
+                self.setProperty("soon", "true")
         self.setMinimumHeight(66)
 
         lay = QHBoxLayout(self)
@@ -330,12 +317,25 @@ class ContestsPage(QWidget):
     def _update_countdown(self) -> None:
         if not self._next or not self._cd_label:
             return
+        # 页面不可见时没必要每秒刷新，省点 CPU
+        if not self.isVisible():
+            return
         now = int(datetime.now().timestamp())
         c = self._next
         if c.start_time > now:
             self._cd_label.setText(fmt_remaining(c.start_time - now))
         else:
             self._cd_label.setText(fmt_remaining(c.end_time - now))
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        """切回本页时立刻刷新一次倒计时，别等下一秒。"""
+        super().showEvent(event)
+        self._update_countdown()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        super().hideEvent(event)
+
+    MAX_ROWS = 20   # 列表最多显示这么多场，多了没人看
 
     def _build_list(self, contests: list[Contest]) -> None:
         clear_layout(self.list_box)
@@ -345,9 +345,17 @@ class ContestsPage(QWidget):
                 "还没有比赛数据。点右上角「同步数据」。", P.dim2, 12))
             return
 
+        # 每场一行、每行十来个控件，全画出来几百个就慢了。
+        # 挑最近的 N 场（含正在进行和刚结束的），月份分组只在里面分。
+        now_ts = int(datetime.now().timestamp())
+        recent = [c for c in contests if c.end_time >= now_ts - 3600 * 6]
+        recent.sort(key=lambda c: c.start_time)
+        shown = recent[: self.MAX_ROWS]
+        hidden = len(recent) - len(shown)
+
         # 按天分组
         groups: dict[str, list[Contest]] = {}
-        for c in contests:
+        for c in shown:
             key = c.start_dt.strftime("%m-%d")
             groups.setdefault(key, []).append(c)
 
@@ -380,6 +388,10 @@ class ContestsPage(QWidget):
                 row = ContestRow(c, self._toggle_reminder,
                                  lambda x: self.state.open_url(x.url))
                 self.list_box.addWidget(row)
+
+        if hidden > 0:
+            self.list_box.addWidget(make_label(
+                f"还有 {hidden} 场更远的比赛没列出。", P.dim2, 10))
 
 
 
