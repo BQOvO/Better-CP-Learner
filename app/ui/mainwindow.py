@@ -361,12 +361,6 @@ class MainWindow(QMainWindow):
         self._init_tray()
         self._init_reminder()
 
-        # 把主窗口句柄告诉 state，分屏时要用
-        try:
-            self.state.set_main_window_handle(int(self.winId()))
-        except Exception:  # noqa: BLE001
-            pass
-
         self._sync_timer = QTimer(self)
         self._reschedule_auto_sync()
         self._sync_timer.timeout.connect(self._auto_sync)
@@ -738,11 +732,40 @@ class MainWindow(QMainWindow):
                 if hasattr(page, "refresh"):
                     page.refresh()
             else:
-                QMessageBox.warning(self, "同步没成功", msg or "原因不明")
+                self._warn_sync_failed(msg)
+
         except Exception:  # noqa: BLE001
             # 收尾出错不能把按钮留在禁用状态
             self._set_syncing(False)
             raise
+
+    def _warn_sync_failed(self, msg: str) -> None:
+        """同步失败：洛谷凭据过期的话，顺手给一个能点的「去重新登录」。
+
+        之前这里只有一个「知道了」，人去设置页还得自己找按钮——
+        这就是「压根没给重新登录的按钮」那件事。
+        """
+        text = msg or "原因不明"
+        luogu_fail = "洛谷" in text and (
+            "登录态无效" in text or "还没登录" in text or "未登录" in text
+        )
+        if not luogu_fail:
+            QMessageBox.warning(self, "同步没成功", text)
+            return
+
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("洛谷要重新登录")
+        box.setText("洛谷的登录态不认了，这次只同步到了 CF 的数据。")
+        box.setDetailedText(text)
+        btn_go = box.addButton("去重新登录", QMessageBox.AcceptRole)
+        box.addButton("以后再说", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is btn_go:
+            self.switch_to("设置")
+            page = self._pages.get("设置")
+            if page is not None and hasattr(page, "_login_luogu"):
+                page._login_luogu()
 
     def _auto_sync(self) -> None:
         if getattr(self, "_syncing", False):

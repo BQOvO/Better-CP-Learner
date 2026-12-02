@@ -126,19 +126,38 @@ class AppState(QObject):
         """是否「有」洛谷凭据。
 
         注意这只代表存过 __client_id，不代表它还有效。
-        真正判断能不能用要调 LuoguSource.check_login()。
-        界面上显示登录状态时必须用后者，不然会出现
-        「显示已登录但同步不了」——之前就是这么坑的。
+        真正判断能不能用要调 verify_luogu()。
+        同步流程不能拿它当闸门——cookie 过期了它照样 True，
+        结果是「点了同步，只同步了 CF，洛谷那边一声不响」。
         """
         return bool(self.luogu_client_id)
 
     @property
     def luogu_verified(self) -> bool:
         """上次验证是否通过。设置页用这个显示状态。"""
-        return self.store.get_setting("luogu_verified", "0") == "1"
+        return self.store.get_setting("luogu_verified", "") == "1"
+
+    @property
+    def luogu_verify_state(self) -> str:
+        """登录态三态：ok / fail / unknown。
+
+        unknown 是「存了凭据但从来没验过」。它跟「验过且失败」必须分开——
+        之前两者共用默认值 "0"，结果一升级、或者手动粘完 cookie，
+        界面立刻喊「凭据已失效」，人以为自己被登出了，其实只是没验过。
+        """
+        raw = self.store.get_setting("luogu_verified", "")
+        if raw == "1":
+            return "ok"
+        if raw == "0":
+            return "fail"
+        return "unknown"
 
     def set_luogu_verified(self, ok: bool) -> None:
         self.store.set_setting("luogu_verified", "1" if ok else "0")
+
+    def clear_luogu_verified(self) -> None:
+        """把验证结论抹掉，回到「没验过」。换凭据、退出登录时用。"""
+        self.store.set_setting("luogu_verified", "")
 
     def verify_luogu(self) -> tuple[bool, str]:
         """真的去洛谷验一次登录态。
@@ -184,66 +203,8 @@ class AppState(QObject):
         return f"https://www.luogu.com.cn/problem/{local_id}"
 
     def open_problem(self, oj: str, local_id: str) -> bool:
-        """打开题目。
-
-        如果开了「分屏做题」，会：
-          1. 用默认浏览器打开链接
-          2. 等浏览器窗口出来
-          3. 把练题台摆左半边、浏览器摆右半边
-
-        关掉分屏就只是普通打开。
-        """
-        url = self.problem_url(oj, local_id)
-        split = self.store.get_setting("split_view", "1") == "1"
-
-        if not split:
-            return self.open_url(url)
-
-        # 分屏模式
-        try:
-            from app.core import splitview
-
-            # 先记下打开前有哪些浏览器进程，好认出新窗口
-            before = splitview._browser_pids()
-
-            if not self.open_url(url):
-                return False
-
-            # 等浏览器窗口出现（最多 8 秒）
-            import time
-
-            hwnd = 0
-            for _ in range(40):
-                time.sleep(0.2)
-                after = splitview._browser_pids()
-                new_pids = after - before
-                if new_pids:
-                    hwnd = splitview.find_browser_window(
-                        prefer_pid=next(iter(new_pids))
-                    )
-                if not hwnd:
-                    hwnd = splitview.find_browser_window()
-                if hwnd:
-                    break
-
-            if not hwnd:
-                return True   # 浏览器开了但没找到窗口，至少链接开了
-
-            # 摆位置
-            app_hwnd = self._main_window_handle()
-            if app_hwnd:
-                splitview.arrange_side_by_side(app_hwnd, hwnd, app_ratio=0.45)
-            return True
-        except Exception:  # noqa: BLE001
-            # 分屏失败不影响打开题目
-            return True
-
-    def _main_window_handle(self) -> int:
-        """主窗口的 Win32 句柄。由主窗口注册进来。"""
-        return getattr(self, "_main_hwnd", 0)
-
-    def set_main_window_handle(self, hwnd: int) -> None:
-        self._main_hwnd = hwnd
+        """打开题目：直接交给系统浏览器。"""
+        return self.open_url(self.problem_url(oj, local_id))
 
     @staticmethod
     def open_url(url: str) -> bool:
