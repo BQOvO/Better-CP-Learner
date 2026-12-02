@@ -179,27 +179,21 @@ class SettingsPage(QWidget):
         row3.right.addWidget(self.anim_check)
         card.body.addWidget(row3)
 
-        # 分屏做题
-        self.split_check = QCheckBox()
-        self.split_check.setChecked(
-            self.state.store.get_setting("split_view", "1") == "1"
-        )
-        self.split_check.toggled.connect(self._on_split)
-
-        row4 = SettingRow(
-            "分屏做题",
-            "点开题目时，练题台缩到左半边、浏览器摆右半边。"
-            "关掉就只是普通地在浏览器里打开",
-        )
-        row4.right.addWidget(self.split_check)
-        card.body.addWidget(row4)
-
         return card
 
     # -- 账号 ------------------------------------------------------------
 
     def _build_account(self) -> SettingCard:
-        card = SettingCard("Codeforces", "CF 的数据是公开的，不用登录，填用户名就行。")
+        card = SettingCard(
+            "Codeforces",
+            "CF 的数据是公开的，不用登录，填用户名就行。"
+            "填错了或者想换账号，改完点「保存」再点「验证」。",
+        )
+
+        self.cf_status = QLabel("")
+        self.cf_status.setWordWrap(True)
+        self.cf_status.setStyleSheet("font-size:11.5px; background:transparent;")
+        card.body.addWidget(self.cf_status)
 
         row = SettingRow("用户名", "比如 tourist")
         self.cf_handle = QLineEdit()
@@ -215,58 +209,98 @@ class SettingsPage(QWidget):
         btn_test = QPushButton("验证")
         btn_test.clicked.connect(self._test_cf)
         row.right.addWidget(btn_test)
+
+        # 换账号用：清掉现在的，从头填
+        btn_reset = QPushButton("清除")
+        btn_reset.setToolTip("把用户名清空，从头填一个")
+        btn_reset.clicked.connect(self._reset_cf)
+        row.right.addWidget(btn_reset)
         card.body.addWidget(row)
+
+        self._refresh_cf_status()
         return card
+
+    def _refresh_cf_status(self) -> None:
+        handle = self.state.cf_handle
+        if handle:
+            self.cf_status.setText(
+                f'<span style="color:{P.ok}; font-weight:600;">● 已设置</span>'
+                f'　{handle}'
+            )
+        else:
+            self.cf_status.setText(
+                f'<span style="color:{P.dim2};">○ 还没填</span>　'
+                f'不填就拿不到 CF 的数据'
+            )
+
+    def _reset_cf(self) -> None:
+        self.cf_handle.clear()
+        self.state.cf_handle = ""
+        self._refresh_cf_status()
 
     # -- 洛谷 ------------------------------------------------------------
 
     def _build_luogu(self) -> SettingCard:
-        card = SettingCard(
-            "洛谷",
-            "洛谷没有公开接口，提交记录必须带登录凭证。登录窗口是软件自己内嵌的浏览器，"
-            "凭据存在软件自己的目录里，不会去读你系统浏览器的数据。",
-        )
+        card = SettingCard("洛谷", "提交记录必须登录才能拿。")
 
+        # 状态行
         self.luogu_status = QLabel("")
         self.luogu_status.setWordWrap(True)
-        self.luogu_status.setStyleSheet(
-            f"font-size:11.5px; background:transparent;"
-        )
+        self.luogu_status.setStyleSheet("font-size:12px; background:transparent;")
         card.body.addWidget(self.luogu_status)
 
-        row = SettingRow("登录状态", "")
+        # 操作按钮单独一行，不会被右边的输入框挤成一条缝
+        ops = QWidget()
+        ops.setStyleSheet("background: transparent;")
+        oh = QHBoxLayout(ops)
+        oh.setContentsMargins(0, 6, 0, 0)
+        oh.setSpacing(9)
+
+        self.btn_luogu_login = QPushButton("登录 / 重新登录")
+        self.btn_luogu_login.setObjectName("primary")
+        self.btn_luogu_login.clicked.connect(self._login_luogu)
+        oh.addWidget(self.btn_luogu_login)
+
+        self.btn_luogu_verify = QPushButton("验证一下")
+        self.btn_luogu_verify.setToolTip("真的去洛谷试一次，确认凭据还有效")
+        self.btn_luogu_verify.clicked.connect(self._verify_luogu)
+        oh.addWidget(self.btn_luogu_verify)
+
+        self.btn_luogu_logout = QPushButton("清除凭据")
+        self.btn_luogu_logout.setToolTip("把存着的登录信息删掉")
+        self.btn_luogu_logout.clicked.connect(self._logout_luogu)
+        oh.addWidget(self.btn_luogu_logout)
+
+        oh.addStretch(1)
+        card.body.addWidget(ops)
+
+        # UID（一般不用手填）
+        uid_row = SettingRow("洛谷 UID", "登录成功后自动填，也可以手动填")
         self.luogu_uid = QLineEdit()
-        self.luogu_uid.setPlaceholderText("洛谷 UID（登录后自动填）")
+        self.luogu_uid.setPlaceholderText("数字，比如 123456")
         self.luogu_uid.setText(self.state.luogu_uid)
         self.luogu_uid.setFixedWidth(180)
-        row.right.addWidget(self.luogu_uid)
+        uid_row.right.addWidget(self.luogu_uid)
 
-        btn_login = QPushButton("登录洛谷")
-        btn_login.setObjectName("primary")
-        btn_login.clicked.connect(self._login_luogu)
-        row.right.addWidget(btn_login)
+        btn_uid = QPushButton("保存")
+        btn_uid.clicked.connect(self._save_luogu_uid)
+        uid_row.right.addWidget(btn_uid)
+        card.body.addWidget(uid_row)
 
-        btn_verify = QPushButton("验证")
-        btn_verify.setToolTip("真的去洛谷试一次，确认凭据还有效")
-        btn_verify.clicked.connect(self._verify_luogu)
-        row.right.addWidget(btn_verify)
-
-        btn_logout = QPushButton("退出登录")
-        btn_logout.clicked.connect(self._logout_luogu)
-        row.right.addWidget(btn_logout)
-        card.body.addWidget(row)
-
-        # 手动粘贴兜底
+        # 手动粘 cookie（兜底）
         self.manual_box = QWidget()
         self.manual_box.setStyleSheet("background: transparent;")
         mv = QVBoxLayout(self.manual_box)
-        mv.setContentsMargins(0, 6, 0, 0)
+        mv.setContentsMargins(0, 10, 0, 0)
         mv.setSpacing(8)
 
-        tip = QLabel("手动粘贴（内嵌浏览器用不了时的后路）：在浏览器登录后按 F12，"
-                     "Application → Cookies 里找这两个值")
+        tip = QLabel(
+            "内嵌浏览器起不来时的后路：在浏览器里登录洛谷，按 F12 → "
+            "Application → Cookies，把这两个值复制过来"
+        )
         tip.setWordWrap(True)
-        tip.setStyleSheet(f"color:{P.dim2}; font-size:10.5px; background:transparent;")
+        tip.setStyleSheet(
+            f"color:{P.dim2}; font-size:10.5px; background:transparent;")
         mv.addWidget(tip)
 
         row2 = QWidget()
@@ -281,7 +315,7 @@ class SettingsPage(QWidget):
         h2.addWidget(self.client_id, 1)
 
         self.c3vk = QLineEdit()
-        self.c3vk.setPlaceholderText("C3VK")
+        self.c3vk.setPlaceholderText("C3VK（可以不填）")
         self.c3vk.setText(self.state.luogu_c3vk)
         h2.addWidget(self.c3vk, 1)
 
@@ -416,15 +450,15 @@ class SettingsPage(QWidget):
     def _on_anim(self, on: bool) -> None:
         self.state.store.set_setting("animations", "1" if on else "0")
 
-    def _on_split(self, on: bool) -> None:
-        self.state.store.set_setting("split_view", "1" if on else "0")
-
     # -- 账号回调 --------------------------------------------------------
 
     def _save_cf(self) -> None:
         self.state.cf_handle = self.cf_handle.text()
+        self._refresh_cf_status()
         QMessageBox.information(
-            self, "存好了", f"CF 用户名存成 {self.state.cf_handle or '（空）'}"
+            self, "存好了",
+            f"CF 用户名存成 {self.state.cf_handle or '（空）'}。\n\n"
+            f"点「验证」可以确认这个名字在 CF 上存在。"
         )
 
     def _test_cf(self) -> None:
@@ -446,35 +480,56 @@ class SettingsPage(QWidget):
     # -- 洛谷回调 --------------------------------------------------------
 
     def _refresh_luogu_status(self) -> None:
-        """显示登录状态。
+        """显示登录状态，并按状态调整按钮。
 
-        关键是：不能只看「存了没存 __client_id」，得看上次验证的结果。
+        关键：不能只看「存了没存 __client_id」，得看上次验证的结果。
         之前只判断有没有值，结果 cookie 早就失效了界面还显示已登录，
         点同步才发现没数据。
+
+        三态：没存 / 存了但没验过 / 验过了（通过或失效）。中间那档不能
+        跟「失效」合并——一升级或者手动粘完 cookie 就喊「已失效」，
+        人会以为自己被登出了，其实只是没验过。
         """
-        if not self.state.luogu_client_id:
+        has = bool(self.state.luogu_client_id)
+        st = self.state.luogu_verify_state
+
+        if not has:
             self.luogu_status.setText(
-                f'<span style="color:{P.dim2};">○ 未登录</span>　'
-                f'登录后才能同步洛谷的提交记录'
+                f'<span style="color:{P.dim2};">○ 还没登录洛谷</span><br>'
+                f'<span style="color:{P.dim2}; font-size:10.5px;">'
+                f'不登录也能看题单和比赛，但拿不到你的提交记录</span>'
             )
+            self.btn_luogu_login.setText("登录洛谷")
+            self.btn_luogu_verify.setEnabled(False)
+            self.btn_luogu_logout.setEnabled(False)
             return
 
-        if self.state.luogu_verified:
-            uid = self.state.luogu_uid or "（uid 未填）"
+        if st == "ok":
+            uid = self.state.luogu_uid or "未知"
             self.luogu_status.setText(
                 f'<span style="color:{P.ok}; font-weight:600;">● 已登录</span>'
-                f'　UID {uid}'
+                f'　UID {uid}<br>'
+                f'<span style="color:{P.dim2}; font-size:10.5px;">'
+                f'上次验证是通过的。同步时提示失效的话，点「登录 / 重新登录」再来一次</span>'
+            )
+        elif st == "unknown":
+            self.luogu_status.setText(
+                f'<span style="color:{P.accent}; font-weight:600;">'
+                f'● 存了凭据，还没验过</span><br>'
+                f'<span style="color:{P.dim2}; font-size:10.5px;">'
+                f'点「验证一下」确认它还能用。洛谷的登录态有期限，放久了会失效</span>'
             )
         else:
             self.luogu_status.setText(
                 f'<span style="color:{P.warn}; font-weight:600;">'
-                f'⚠ 凭据已失效</span>　'
-                f'存过登录信息，但洛谷那边不认了，得重新登录一次。'
-                f'<br><span style="color:{P.dim2}; font-size:10px;">'
-                f'洛谷的登录态是有期限的，过期后要重新登。'
-                f'另外洛谷有反爬拦截，之前因为这个抓不到数据，已经修好了。'
-                f'</span>'
+                f'⚠ 凭据已失效</span><br>'
+                f'<span style="color:{P.warn}; font-size:10.5px;">'
+                f'存过登录信息，但洛谷那边不认了。点下面的「登录 / 重新登录」再登一次</span>'
             )
+
+        self.btn_luogu_login.setText("登录 / 重新登录")
+        self.btn_luogu_verify.setEnabled(True)
+        self.btn_luogu_logout.setEnabled(True)
 
     def _login_luogu(self) -> None:
         from app.ui.pages.login_dialog import LuoguLoginDialog
@@ -500,6 +555,8 @@ class SettingsPage(QWidget):
             ok, msg = self.state.verify_luogu()
 
             if ok:
+                # 验证里会顺手把 uid 补上，输入框得跟着变
+                self.luogu_uid.setText(self.state.luogu_uid)
                 self._refresh_luogu_status()
                 QMessageBox.information(
                     self, "登录好了",
@@ -522,7 +579,7 @@ class SettingsPage(QWidget):
     def _logout_luogu(self) -> None:
         self.state.luogu_client_id = ""
         self.state.luogu_c3vk = ""
-        self.state.set_luogu_verified(False)
+        self.state.clear_luogu_verified()
         self.client_id.clear()
         self.c3vk.clear()
         self._refresh_luogu_status()
@@ -530,12 +587,12 @@ class SettingsPage(QWidget):
     def _verify_luogu(self) -> None:
         """真的去洛谷试一次。"""
         self.luogu_status.setText("正在验证…")
-        self.luogu_status.setStyleSheet("font-size:11.5px;")
         from PySide6.QtWidgets import QApplication
 
         QApplication.processEvents()
 
         ok, msg = self.state.verify_luogu()
+        self.luogu_uid.setText(self.state.luogu_uid)
         self._refresh_luogu_status()
         if ok:
             QMessageBox.information(
@@ -544,15 +601,26 @@ class SettingsPage(QWidget):
         else:
             QMessageBox.warning(
                 self, "验证没通过",
-                f"{msg}\n\n可能是 cookie 过期了，重新登录一次就好。"
+                f"{msg}\n\n可能是 cookie 过期了，点「登录 / 重新登录」再登一次。"
             )
 
     def _save_luogu_manual(self) -> None:
         self.state.luogu_client_id = self.client_id.text().strip()
         self.state.luogu_c3vk = self.c3vk.text().strip()
-        self.state.luogu_uid = self.luogu_uid.text().strip()
+        # 换了凭据就回到「没验过」，别让上一次的结论继续挂着
+        self.state.clear_luogu_verified()
         self._refresh_luogu_status()
-        QMessageBox.information(self, "存好了", "洛谷凭据已保存。")
+        QMessageBox.information(
+            self, "存好了",
+            "洛谷凭据已保存。点「验证一下」确认能不能用。"
+        )
+
+    def _save_luogu_uid(self) -> None:
+        self.state.luogu_uid = self.luogu_uid.text().strip()
+        QMessageBox.information(
+            self, "存好了",
+            f"洛谷 UID 存成 {self.state.luogu_uid or '（空）'}"
+        )
 
     # -- 同步回调 --------------------------------------------------------
 
@@ -751,8 +819,8 @@ class SettingsPage(QWidget):
         self.luogu_uid.setText(self.state.luogu_uid)
         self.client_id.setText(self.state.luogu_client_id)
         self.c3vk.setText(self.state.luogu_c3vk)
+        self._refresh_cf_status()
         self._refresh_luogu_status()
-
 
     def restyle(self) -> None:
         """换主题后重涂。"""

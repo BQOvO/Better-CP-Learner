@@ -22,7 +22,6 @@
 
 from __future__ import annotations
 
-import webbrowser
 from datetime import datetime
 from typing import Optional
 
