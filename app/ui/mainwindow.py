@@ -30,8 +30,8 @@ from PySide6.QtGui import (
     QPainterPath, QPen, QPixmap,
 )
 from PySide6.QtWidgets import (
-    QButtonGroup, QFrame, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
-    QPushButton, QStackedWidget, QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QFrame, QHBoxLayout, QLabel, QMainWindow,
+    QMessageBox, QPushButton, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from app import config as cfg
@@ -140,6 +140,7 @@ class TitleBar(QWidget):
         name.setStyleSheet(
             f"color:{P.txt}; font-size:13px; font-weight:600; letter-spacing:.3px;"
         )
+        self.name_label = name
         lay.addWidget(name)
 
         self.sub = QLabel("")
@@ -188,6 +189,13 @@ class TitleBar(QWidget):
         if event.button() == Qt.LeftButton:
             self.win.toggle_max()
 
+    def restyle(self) -> None:
+        """换主题后重涂标题栏。"""
+        self.name_label.setStyleSheet(
+            f"color:{P.txt}; font-size:13px; font-weight:600; letter-spacing:.3px;"
+        )
+        self.sub.setStyleSheet(f"color:{P.dim2}; font-size:11px;")
+
 
 class Sidebar(QWidget):
     """左侧导航栏。"""
@@ -211,7 +219,7 @@ class Sidebar(QWidget):
         self.group.setExclusive(True)
         self.buttons: dict[str, NavButton] = {}
 
-        names = ["概览", "题单", "比赛", "弱点", "记录"]
+        names = ["概览", "题单", "比赛", "能力", "记录"]
         for name in names:
             b = NavButton(name)
             b.clicked.connect(lambda _=False, n=name: on_nav(n))
@@ -247,6 +255,20 @@ class Sidebar(QWidget):
     def set_current(self, name: str) -> None:
         for n, b in self.buttons.items():
             b.setChecked(n == name)
+
+    def restyle(self) -> None:
+        """换主题后重新涂一遍。侧栏里有些颜色是建的时候写死的。"""
+        self.setStyleSheet(f"""
+            QWidget#sidebar {{
+                background: {P.panel};
+                border-right: 1px solid {P.line};
+            }}
+        """)
+        self.sync_label.setStyleSheet(
+            f"color:{P.dim2}; font-size:10px; padding:0 6px;"
+        )
+        for b in self.buttons.values():
+            b.update()
 
 
 class MainWindow(QMainWindow):
@@ -326,13 +348,14 @@ class MainWindow(QMainWindow):
         root.addLayout(body, 1)
 
         self._pages: dict[str, QWidget] = {}
-        self._tab_names = ["概览", "题单", "比赛", "弱点", "记录", "设置"]
+        self._tab_names = ["概览", "题单", "比赛", "能力", "记录", "设置"]
 
         self.apply_theme()
         self._build_pages()
 
-        # 主题一变就重设样式并重建页面（配色是编译进样式表的）
+        # 主题一变就重设样式并通知各页面重涂；缩放变了要重建页面
         self.state.theme_changed.connect(self._on_theme_changed)
+        self.state.scale_changed.connect(self._on_scale_changed)
         self.state.auto_sync_changed.connect(self._reschedule_auto_sync)
 
         self._init_tray()
@@ -342,10 +365,10 @@ class MainWindow(QMainWindow):
         self._reschedule_auto_sync()
         self._sync_timer.timeout.connect(self._auto_sync)
 
-    # -- 主题 ------------------------------------------------------------
+    # -- 主题与缩放 ------------------------------------------------------
 
     def apply_theme(self) -> None:
-        """把当前配色应用到整棵树。"""
+        """把当前配色和缩放应用到整棵树。"""
         from app.ui import theme as theme_mod
 
         sheet = theme_mod.current_stylesheet()
@@ -362,28 +385,64 @@ class MainWindow(QMainWindow):
         self.page_title.setStyleSheet(
             f"color:{theme_mod.P.txt}; font-size:17px; font-weight:600;"
         )
+        # 侧栏和标题栏里有直接写死颜色的控件，得重新涂一遍
+        self.sidebar.restyle()
+        self.titlebar.restyle()
 
     def _on_theme_changed(self, name: str) -> None:
-        """换主题：重设样式，然后把页面重建一遍。
+        """换主题：只重设样式，不重建页面。
 
-        页面里大量用了 f-string 把颜色写进样式，运行期不会跟着变，
-        所以重建最省事也最不容易出错。代价是切主题时有一瞬间的白屏，
-        页面不多，肉眼基本看不出来。
+        页面里的样式是用 f-string 拼的，运行期不会跟着变，所以换主题后
+        要通知每个页面自己重涂一遍（页面的 restyle 方法）。
+        比整个重建快点，也不会闪白屏。
         """
         from app.ui import theme as theme_mod
 
         theme_mod.set_theme(name)
-
-        # 清掉旧页面
-        while self.stack.count():
-            w = self.stack.widget(0)
-            self.stack.removeWidget(w)
-            w.setParent(None)
-            w.deleteLater()
-
-        self._pages.clear()
         self.apply_theme()
+
+        for page in self._pages.values():
+            if hasattr(page, "restyle"):
+                try:
+                    page.restyle()
+                except Exception:  # noqa: BLE001
+                    pass
+        self.refresh_header()
+
+    def _on_scale_changed(self) -> None:
+        """换缩放：字体和样式表都按新比例重算。
+
+        控件位置没法平滑过渡（Qt 里尺寸是写死的），所以要重建页面。
+        这个操作不频繁，重建一次可以接受。
+        """
+        from app.ui import scaling
+
+        app = QApplication.instance()
+        if app is not None:
+            scaling.apply_to(app, self.state.ui_scale)
+
+        # 窗口尺寸按比例调整，但别超出屏幕
+        screen = self.screen().availableGeometry()
+        base_w, base_h = 1280, 830
+        s = scaling.current()
+        w = min(int(base_w * s), screen.width() - 40)
+        h = min(int(base_h * s), screen.height() - 60)
+        if not self._maximized:
+            self.resize(w, h)
+        self.setMinimumSize(int(1000 * s * 0.85), int(660 * s * 0.85))
+
+        # 重建页面，让写死的尺寸跟着新比例走
+        while self.stack.count():
+            pg = self.stack.widget(0)
+            self.stack.removeWidget(pg)
+            pg.setParent(None)
+            pg.deleteLater()
+        self._pages.clear()
+
+        self.apply_theme()
+        current = self.page_title.text()
         self._build_pages()
+        self.switch_to(current if current in self._pages else "概览")
         self.refresh_header()
 
     # -- 窗口拖动与缩放 --------------------------------------------------
@@ -496,13 +555,13 @@ class MainWindow(QMainWindow):
         from app.ui.pages.records import RecordsPage
         from app.ui.pages.settings import SettingsPage
         from app.ui.pages.trainings import TrainingsPage
-        from app.ui.pages.weakness import WeaknessPage
+        from app.ui.pages.weakness import AbilitiesPage
 
         builders = {
             "概览": OverviewPage,
             "题单": TrainingsPage,
             "比赛": ContestsPage,
-            "弱点": WeaknessPage,
+            "能力": AbilitiesPage,
             "记录": RecordsPage,
             "设置": SettingsPage,
         }

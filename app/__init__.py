@@ -16,6 +16,6 @@
 一个记录算法刷题过程的工作台。
 """
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 __app_name__ = "练题台"
 __app_name_en__ = "Better CP Learner"

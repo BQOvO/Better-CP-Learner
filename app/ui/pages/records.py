@@ -355,3 +355,24 @@ class RecordsPage(QWidget):
         if bar.value() > bar.maximum() - 200:
             self._shown += self.PAGE
             self.refresh()
+
+
+    def restyle(self) -> None:
+        """换主题后重涂。"""
+        try:
+            self.view.setStyleSheet(f"""
+                QListView {{
+                    background: {P.panel};
+                    border: 1px solid {P.line};
+                    border-radius: 8px;
+                    padding: 4px 0;
+                    outline: none;
+                }}
+            """)
+            self.count_label.setStyleSheet(
+                f"color:{P.dim2}; font-size:11px;"
+            )
+            self.view.viewport().update()
+        except Exception as e:  # noqa: BLE001
+            import logging
+            logging.getLogger(__name__).warning("restyle failed: %s", e)

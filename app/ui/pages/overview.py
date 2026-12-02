@@ -367,3 +367,19 @@ class OverviewPage(QWidget):
             self.recent_box.addWidget(row)
             if i < len(subs) - 1:
                 self.recent_box.addWidget(HLine())
+
+
+    def restyle(self) -> None:
+        """换主题后重涂。"""
+        try:
+            self.refresh()
+        except Exception as e:  # noqa: BLE001
+            import logging
+
+            logging.getLogger(__name__).warning("restyle failed: %s", e)
+            return
+
+        # 自绘控件在数据没变时不会自己重画，得显式戳一下
+        for w in (self.heatmap, self.bars, self.rating_chart):
+            if hasattr(w, "repaint_theme"):
+                w.repaint_theme()
