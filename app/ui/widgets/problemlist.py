@@ -52,6 +52,7 @@ class ProblemRowData:
     difficulty: str = ""
     verdict: str = ""
     pid: str = ""
+    has_note: bool = False
 
     @classmethod
     def from_problem(cls, p: Any, verdict: str = "") -> "ProblemRowData":
@@ -62,6 +63,7 @@ class ProblemRowData:
             difficulty=getattr(p, "difficulty", "") or "",
             verdict=verdict,
             pid=getattr(p, "pid", ""),
+            has_note=bool(getattr(p, "note", "") or ""),
         )
 
 
@@ -183,6 +185,13 @@ class ProblemDelegate(QStyledItemDelegate):
             painter.drawText(
                 QRect(rect.right() - 74, rect.top(), 70, rect.height()),
                 Qt.AlignRight | Qt.AlignVCenter, r.difficulty)
+
+        # 有思路笔记的，右上角点一个小圆点
+        if r.has_note:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(P.accent))
+            dot_x = rect.right() - (78 if r.difficulty else 10)
+            painter.drawEllipse(dot_x, cy - 2, 4, 4)
 
         # 分隔线
         painter.setPen(QPen(QColor(P.line2), 1))

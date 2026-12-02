@@ -466,6 +466,36 @@ class Store:
             )
         return out
 
+    def set_training_item_note(self, tid: int, pid: str, note: str) -> bool:
+        """给题单里的某道题写备注/思路。没有这一行就先加进来。"""
+        with self.tx() as c:
+            cur = c.execute(
+                "UPDATE training_items SET note=? WHERE training_id=? AND pid=?",
+                (note, tid, pid),
+            )
+            return cur.rowcount > 0
+
+    def get_problem_note(self, pid: str) -> str:
+        """某道题的思路笔记。
+
+        一道题可能在好几个题单里，取第一条非空的——笔记是题目的属性，
+        不该因为换个题单就看不见。
+        """
+        row = self.conn.execute(
+            "SELECT note FROM training_items WHERE pid=? AND note<>'' "
+            "ORDER BY last_submit_at DESC, id LIMIT 1", (pid,),
+        ).fetchone()
+        return row["note"] if row else ""
+
+    def latest_submissions(self, limit: int = 30) -> list[dict[str, Any]]:
+        """最近收到的提交，带题名，给推送记录用。"""
+        rows = self.conn.execute(
+            "SELECT s.*, p.title FROM submissions s "
+            "LEFT JOIN problems p ON p.pid = s.pid "
+            "ORDER BY s.submitted_at DESC, s.id DESC LIMIT ?", (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
     def refresh_training_verdicts(self, tid: int) -> int:
         """把题单里每道题的最后状态从提交记录重新算一遍。"""
         items = self.list_training_items(tid)

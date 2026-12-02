@@ -34,10 +34,21 @@ class AppState(QObject):
     auto_sync_changed = Signal()     # 自动同步间隔改了
     theme_changed = Signal(str)      # 主题变了
     scale_changed = Signal(float)    # 界面缩放变了
+    push_received = Signal(str)      # 浏览器推过来一条数据（pid 或空）
 
     def __init__(self, store: Store, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
         self.store = store
+        self.bridge = None           # BridgeServer，由主窗口装上
+
+    def notify_push(self, focus: str = "") -> None:
+        """浏览器推过来东西了：让界面知道。
+
+        注意这可能从 HTTP 线程调过来。Qt 信号跨线程发是安全的（会排队），
+        所以这里只发信号，不直接碰控件。
+        """
+        self.push_received.emit(focus)
+        self.data_changed.emit()
 
     # -- 主题 -------------------------------------------------------------
 

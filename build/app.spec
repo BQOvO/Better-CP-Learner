@@ -39,6 +39,11 @@ res_dir = ROOT / "app" / "resources"
 if res_dir.exists() and any(res_dir.iterdir()):
     datas.append((str(res_dir), "app/resources"))
 
+# 油猴脚本要跟着走，设置页的「保存脚本文件」靠它
+us_dir = ROOT / "userscript"
+if us_dir.exists() and any(us_dir.iterdir()):
+    datas.append((str(us_dir), "userscript"))
+
 # 隐藏导入：PySide6 有些模块是运行时才 import 的，PyInstaller 静态扫不到
 hiddenimports = [
     "PySide6.QtWebEngineWidgets",

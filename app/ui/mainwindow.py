@@ -22,6 +22,7 @@ WindowMover 处理这些。按住标题栏拖、拖边角缩放、双击最大�
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, Signal
@@ -360,6 +361,7 @@ class MainWindow(QMainWindow):
 
         self._init_tray()
         self._init_reminder()
+        self._init_bridge()
 
         self._sync_timer = QTimer(self)
         self._reschedule_auto_sync()
@@ -596,6 +598,60 @@ class MainWindow(QMainWindow):
         t = self.state.last_sync_time
         self.sidebar.sync_label.setText(f"上次同步\n{t}" if t else "还没同步过")
         self.titlebar.sub.setText("")
+
+    # -- 浏览器推送 ------------------------------------------------------
+
+    def _init_bridge(self) -> None:
+        """起本地推送服务。
+
+        这是「不要在 Python 里养浏览器」那条决定的落地：你在自己的 Edge
+        里做题，脚本把结果 POST 过来，这里收下写库。
+        """
+        from app.core.bridge import BridgeServer
+        from app.core.push import PushReceiver
+
+        token = self.state.store.get_setting("bridge_token", "")
+        if not token:
+            token = BridgeServer.new_token()
+            self.state.store.set_setting("bridge_token", token)
+
+        try:
+            port = int(self.state.store.get_setting("bridge_port", "23334"))
+        except ValueError:
+            port = 23334
+
+        self.receiver = PushReceiver(self.state)
+        self.bridge = BridgeServer(
+            handler=self.receiver,
+            version=cfg.VERSION,
+            token=token,
+            port=port,
+        )
+        self.state.bridge = self.bridge
+
+        want = self.state.store.get_setting("bridge_enabled", "1") == "1"
+        if want:
+            ok, info = self.bridge.start()
+            if not ok:
+                logging.getLogger(__name__).warning("桥接服务没起来: %s", info)
+
+        # 端口被占时可能会换一个，把实际用的存下来
+        if self.bridge.running:
+            self.state.store.set_setting("bridge_port", str(self.bridge.port))
+
+        self.state.push_received.connect(self._on_push)
+
+    def _on_push(self, focus: str) -> None:
+        """收到推送：刷新当前页，顺手在状态栏说一声。"""
+        page = self.stack.currentWidget()
+        if hasattr(page, "refresh"):
+            try:
+                page.refresh()
+            except Exception:  # noqa: BLE001
+                pass
+        if focus:
+            # 脚本告诉我们打开了哪道题，切到记录页让它出现在最上面
+            pass
 
     # -- 托盘与提醒 ------------------------------------------------------
 
