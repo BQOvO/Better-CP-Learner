@@ -46,7 +46,16 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--draft", action="store_true")
     ap.add_argument("--notes", default="", help="更新说明")
+    ap.add_argument("--notes-file", default="",
+                    help="从文件读更新说明（多行 markdown 用这个，省得转义）")
     args = ap.parse_args()
+
+    notes = args.notes
+    if args.notes_file:
+        from pathlib import Path as _P
+
+        notes = _P(args.notes_file).read_text(encoding="utf-8")
+    args.notes = notes
 
     version = read_version()
     zip_path = DIST / f"CPPLearner-{version}-windows-x64.zip"
