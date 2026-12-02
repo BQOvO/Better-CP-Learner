@@ -1,0 +1,106 @@
+﻿# Copyright (C) 2026 BQ
+#
+# 本文件是「练题台 · Better CP Learner」的一部分。
+#
+# 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
+# 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
+# 任何更新的版本。
+#
+# 本项目基于「有用」的希望分发，但不提供任何担保，甚至不包含适销性
+# 或特定用途适用性的默示担保。详见 GNU Affero 通用公共许可证。
+#
+# 你应该已经随本项目收到了 GNU Affero 通用公共许可证的副本。
+# 如果没有，见 <https://www.gnu.org/licenses/>。
+"""后台同步线程。
+
+网络请求不能放在 UI 线程，否则同步时会整个卡住。
+"""
+
+from __future__ import annotations
+
+from PySide6.QtCore import QThread, Signal
+
+from app.core.syncer import Syncer
+from app.ui.state import AppState
+
+
+class SyncWorker(QThread):
+    """一次同步。"""
+
+    progress = Signal(str, int)        # (说明, 百分比)
+    finished_ok = Signal(bool, str)    # (成功?, 说明)
+
+    def __init__(self, state: AppState) -> None:
+        super().__init__()
+        self.state = state
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def _emit(self, text: str, pct: int) -> None:
+        if not self._cancelled:
+            self.progress.emit(text, pct)
+
+    def run(self) -> None:  # noqa: D401
+        store = self.state.store
+        syncer = Syncer(store)
+        errors: list[str] = []
+        bits: list[str] = []
+
+        try:
+            if self.state.cf_handle:
+                self._emit("正在同步 Codeforces…", 5)
+                r = syncer.sync_codeforces(
+                    self.state.cf_handle,
+                    progress=lambda t, p: self._emit(t, int(p * 0.5)),
+                )
+                if r.cf_submissions:
+                    bits.append(f"CF {r.cf_submissions} 条")
+                errors.extend(r.errors)
+
+            if self.state.has_luogu_auth and not self._cancelled:
+                self._emit("正在同步洛谷…", 50)
+                r = syncer.sync_luogu(
+                    self.state.luogu_uid,
+                    self.state.luogu_cookies,
+                    progress=lambda t, p: self._emit(t, 50 + int(p * 0.45)),
+                )
+                if r.luogu_submissions:
+                    bits.append(f"洛谷 {r.luogu_submissions} 条")
+                errors.extend(r.errors)
+
+            self._emit("正在刷新题单状态…", 96)
+            for t in store.list_trainings():
+                store.refresh_training_verdicts(t.id)
+
+        except Exception as e:  # noqa: BLE001
+            errors.append(str(e))
+
+        if self._cancelled:
+            self.finished_ok.emit(False, "已取消")
+            return
+
+        if errors:
+            self.finished_ok.emit(False, "\n".join(errors[:5]))
+            return
+
+        self._emit("完成", 100)
+        msg = "，".join(bits) if bits else "没有新数据"
+        self.finished_ok.emit(True, msg)
+
+
+class UpdateCheckWorker(QThread):
+    """后台查更新。"""
+
+    result = Signal(object)  # ReleaseInfo | None
+
+    def __init__(self, updater) -> None:
+        super().__init__()
+        self.updater = updater
+
+    def run(self) -> None:
+        try:
+            self.result.emit(self.updater.check())
+        except Exception:  # noqa: BLE001
+            self.result.emit(None)

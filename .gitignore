@@ -1,0 +1,32 @@
+# 构建产物
+build/
+dist/
+*.spec.bak
+*.exe
+*.msi
+*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+*.log
+
+# 本地数据
+*.db
+*.db-wal
+*.db-shm
+data/
+shots/
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+
+# 系统
+Thumbs.db
+desktop.ini
+.DS_Store
