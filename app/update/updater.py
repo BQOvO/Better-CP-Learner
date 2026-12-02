@@ -61,6 +61,7 @@ class ReleaseInfo:
     asset_name: str = ""
     asset_size: int = 0
     asset_digest: str = ""
+    is_installer: bool = False   # True 表示这是 setup.exe，走静默安装
 
     @property
     def has_asset(self) -> bool:
@@ -141,30 +142,33 @@ class Updater:
             published_at=data.get("published_at") or "",
         )
 
+        assets = data.get("assets", []) or []
         want = self._platform_asset_suffix()
-        for asset in data.get("assets", []) or []:
-            name = asset.get("name", "")
-            if not name.lower().endswith(".zip"):
-                continue
-            if want and want.lower() not in name.lower():
-                continue
-            info.asset_url = asset.get("browser_download_url", "")
-            info.asset_name = name
-            info.asset_size = int(asset.get("size", 0))
-            digest = asset.get("digest") or ""
-            info.asset_digest = digest
-            break
 
-        # 没找到平台专属的，退而求其次拿任意 zip
-        if not info.asset_url:
-            for asset in data.get("assets", []) or []:
-                name = asset.get("name", "")
-                if name.lower().endswith(".zip"):
-                    info.asset_url = asset.get("browser_download_url", "")
-                    info.asset_name = name
-                    info.asset_size = int(asset.get("size", 0))
-                    info.asset_digest = asset.get("digest") or ""
-                    break
+        # 优先找安装包（setup.exe），没有才退回 zip。
+        # 安装包的好处是能静默装、能写注册表、卸载有入口。
+        def _pick(suffixes: tuple[str, ...]) -> Optional[dict]:
+            for asset in assets:
+                name = (asset.get("name") or "").lower()
+                if not name.endswith(suffixes):
+                    continue
+                if want and want.lower() not in name:
+                    continue
+                return asset
+            # 平台名对不上就放宽，拿任意一个
+            for asset in assets:
+                name = (asset.get("name") or "").lower()
+                if name.endswith(suffixes):
+                    return asset
+            return None
+
+        asset = _pick(("-setup.exe",)) or _pick((".exe",)) or _pick((".zip",))
+        if asset:
+            info.asset_url = asset.get("browser_download_url", "")
+            info.asset_name = asset.get("name", "")
+            info.asset_size = int(asset.get("size", 0))
+            info.asset_digest = asset.get("digest") or ""
+            info.is_installer = info.asset_name.lower().endswith(".exe")
         return info
 
     @staticmethod
@@ -220,29 +224,33 @@ class Updater:
 
     # -- 安装 -------------------------------------------------------------
 
-    def install(self, zip_path: Path) -> None:
+    def install(self, package_path: Path) -> None:
         """起一个独立的替换脚本，然后退出主程序由调用方负责。
 
-        脚本做的事：
-          1. 等当前进程退出；
-          2. 解压新版本到程序目录；
-          3. 重新启动程序。
+        两种包两种走法：
+          - setup.exe（安装包）：等主程序退出后跑静默安装，
+            由 Inno Setup 自己处理文件替换和快捷方式；
+          - zip：解压覆盖程序目录。
+
+        zip 这条留着是为了兼容老版本发布的包。
         """
         app_dir = cfg.app_root()
         exe_path = Path(sys.executable) if cfg.is_frozen() else app_dir
+        is_exe = str(package_path).lower().endswith(".exe")
 
         script = Path(tempfile.gettempdir()) / f"{cfg.APP_NAME_EN}-apply-update.py"
         script.write_text(
             _APPLY_SCRIPT.format(
                 pid=os.getpid(),
-                zip_path=str(zip_path),
+                package_path=str(package_path),
+                is_exe=is_exe,
                 app_dir=str(app_dir),
                 exe_path=str(exe_path),
             ),
             encoding="utf-8",
         )
 
-        # 用系统里的 python 跑；打包后没有 python，就用一个小型 cmd 兜底
+        # 用系统里的 python 跑；打包后没有 python，就用一个小型 bat 兜底
         py = shutil.which("pythonw") or shutil.which("python")
         if py:
             subprocess.Popen(
@@ -252,11 +260,22 @@ class Updater:
             )
         elif sys.platform == "win32":
             bat = Path(tempfile.gettempdir()) / f"{cfg.APP_NAME_EN}-apply-update.bat"
+            if is_exe:
+                action = (
+                    f'start /wait "" "{package_path}" '
+                    f'/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOCANCEL '
+                    f'/CLOSEAPPLICATIONS /RESTARTAPPLICATIONS\r\n'
+                )
+            else:
+                action = (
+                    f"powershell -NoProfile -WindowStyle Hidden -Command "
+                    f"\"Expand-Archive -Path '{package_path}' "
+                    f"-DestinationPath '{app_dir}' -Force\"\r\n"
+                )
             bat.write_text(
                 "@echo off\r\n"
                 f"timeout /t 3 /nobreak >nul\r\n"
-                f"powershell -NoProfile -WindowStyle Hidden -Command "
-                f"\"Expand-Archive -Path '{zip_path}' -DestinationPath '{app_dir}' -Force\"\r\n"
+                f"{action}"
                 f"start \"\" \"{exe_path}\"\r\n"
                 f"del \"%~f0\"\r\n",
                 encoding="utf-8",
@@ -277,17 +296,26 @@ def _detached_flags() -> int:
 
 
 _APPLY_SCRIPT = '''\
-"""练题台自动更新 · 替换脚本（主程序退出后执行）。"""
+"""练题台自动更新 · 安装脚本（主程序退出后执行）。
+
+两种包：
+  - setup.exe：跑静默安装，让 Inno Setup 干活；
+  - zip：解压覆盖程序目录。
+
+必须先等主程序退出，否则 exe 被占用，替换会失败。
+"""
 import os, shutil, subprocess, sys, time, zipfile
 from pathlib import Path
 
 PID = {pid}
-ZIP = Path(r"{zip_path}")
+PACKAGE = Path(r"{package_path}")
+IS_EXE = {is_exe}
 APP_DIR = Path(r"{app_dir}")
 EXE = Path(r"{exe_path}")
 
 
-def wait_exit(pid, timeout=30):
+def wait_exit(pid, timeout=60):
+    """等目标进程退出。超时也继续往下走，顶多安装失败。"""
     if os.name != "nt":
         time.sleep(2)
         return
@@ -301,29 +329,77 @@ def wait_exit(pid, timeout=30):
     ctypes.windll.kernel32.CloseHandle(handle)
 
 
+def run_installer():
+    """静默跑安装包。
+
+    /VERYSILENT          全静默，不显示界面
+    /SUPPRESSMSGBOXES    出错不弹框
+    /NORESTART           别自作主张重启
+    /CLOSEAPPLICATIONS   有占用就关掉
+    /RESTARTAPPLICATIONS 装完自动把程序拉起来
+    """
+    flags = [
+        "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+        "/NOCANCEL", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS",
+    ]
+    try:
+        p = subprocess.run(
+            [str(PACKAGE)] + flags,
+            timeout=600,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return p.returncode
+    except Exception:
+        return -1
+
+
+def unpack_zip():
+    try:
+        with zipfile.ZipFile(PACKAGE) as z:
+            z.extractall(APP_DIR)
+        return 0
+    except Exception:
+        return -1
+
+
 def main():
     wait_exit(PID)
-    time.sleep(0.8)
-    if not ZIP.exists():
+    # 给系统一点时间真正释放 exe 的文件句柄
+    time.sleep(1.2)
+
+    if not PACKAGE.exists():
         return 1
-    backup = APP_DIR.with_name(APP_DIR.name + ".old")
+
+    if IS_EXE:
+        code = run_installer()
+        # 安装包自己会把程序拉起来（/RESTARTAPPLICATIONS），这里不再启动
+        success = code in (0, 1641)   # 1641 = 装完要求重启
+    else:
+        code = unpack_zip()
+        success = code == 0
+        if success:
+            try:
+                subprocess.Popen([str(EXE)], close_fds=True)
+            except Exception:
+                pass
+
     try:
-        if backup.exists():
-            shutil.rmtree(backup, ignore_errors=True)
-        with zipfile.ZipFile(ZIP) as z:
-            z.extractall(APP_DIR)
-    except Exception:
-        return 2
-    finally:
-        try:
-            ZIP.unlink(missing_ok=True)
-        except OSError:
-            pass
-    try:
-        subprocess.Popen([str(EXE)], close_fds=True)
-    except Exception:
+        PACKAGE.unlink(missing_ok=True)
+    except OSError:
         pass
-    return 0
+
+    if not success:
+        # 失败了把日志留一份，用户能拿去排查
+        try:
+            Path(os.environ.get("TEMP", ".")).joinpath(
+                "cpplearner-update-fail.txt"
+            ).write_text(
+                f"package={{PACKAGE}}\\nis_exe={{IS_EXE}}\\ncode={{code}}\\n",
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+    return 0 if success else 2
 
 
 if __name__ == "__main__":

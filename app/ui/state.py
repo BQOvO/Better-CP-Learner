@@ -31,10 +31,48 @@ class AppState(QObject):
     data_changed = Signal()          # 数据有变化，页面该刷新了
     sync_started = Signal()
     sync_finished = Signal(bool, str)  # (成功?, 说明)
+    auto_sync_changed = Signal()     # 自动同步间隔改了
+    theme_changed = Signal(str)      # 主题变了
 
     def __init__(self, store: Store, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
         self.store = store
+
+    # -- 主题 -------------------------------------------------------------
+
+    @property
+    def theme(self) -> str:
+        return self.store.get_setting("theme", "light")
+
+    @theme.setter
+    def theme(self, v: str) -> None:
+        self.store.set_setting("theme", v)
+        self.theme_changed.emit(v)
+
+    @property
+    def ui_scale(self) -> float:
+        try:
+            return float(self.store.get_setting("ui_scale", "1.0"))
+        except ValueError:
+            return 1.0
+
+    @property
+    def animations_on(self) -> bool:
+        return self.store.get_setting("animations", "1") == "1"
+
+    @property
+    def auto_sync_minutes(self) -> int:
+        try:
+            return int(self.store.get_setting("auto_sync_minutes", "30"))
+        except ValueError:
+            return 30
+
+    @property
+    def fill_limit(self) -> int:
+        try:
+            return int(self.store.get_setting("fill_limit", "300"))
+        except ValueError:
+            return 300
 
     # -- 配置读写 ---------------------------------------------------------
 

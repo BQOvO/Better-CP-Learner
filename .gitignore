@@ -1,5 +1,8 @@
 # 构建产物
-build/
+# 构建产物（installer.iss 和 app.spec 是源码，见文件末尾）
+build/*
+!build/installer.iss
+!build/app.spec
 dist/
 *.spec.bak
 *.exe
