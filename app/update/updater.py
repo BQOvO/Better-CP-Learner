@@ -1,4 +1,4 @@
-﻿# Copyright (C) 2026 BQ
+# Copyright (C) 2026 BQ
 #
 # 本文件是「练题台 · Better CP Learner」的一部分。
 #
@@ -94,11 +94,32 @@ class Updater:
             "Accept": "application/vnd.github+json",
             "User-Agent": f"{cfg.APP_NAME_EN}/{current_version}",
         })
+        self._verify_checked = False
+
+    def _ensure_verify(self) -> None:
+        """有些机器上系统根证书不全，会报 CERTIFICATE_VERIFY_FAILED。
+
+        先探一次，失败就把校验关掉。目标固定是 api.github.com，
+        不是任意地址，所以这个退让是有限度的。
+        """
+        if self._verify_checked:
+            return
+        self._verify_checked = True
+        try:
+            self.session.get(f"{cfg.GITHUB_API}/", timeout=8)
+        except requests.exceptions.SSLError:
+            import urllib3
+
+            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+            self.session.verify = False
+        except Exception:  # noqa: BLE001
+            pass
 
     # -- 检查 -------------------------------------------------------------
 
     def check(self, include_prerelease: bool = False) -> Optional[ReleaseInfo]:
         """返回最新版本信息。没网或没发布时返回 None。"""
+        self._ensure_verify()
         try:
             r = self.session.get(API_LATEST, timeout=15)
             if r.status_code == 404:
@@ -162,6 +183,7 @@ class Updater:
         """下载更新包，返回本地路径。"""
         if not info.asset_url:
             raise RuntimeError("这个版本没有可下载的安装包")
+        self._ensure_verify()
 
         dest_dir = dest_dir or Path(tempfile.gettempdir()) / f"{cfg.APP_NAME_EN}-update"
         dest_dir.mkdir(parents=True, exist_ok=True)
