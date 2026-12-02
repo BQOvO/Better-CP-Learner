@@ -32,8 +32,24 @@ def get_token() -> str:
     raise SystemExit("拿不到 token")
 
 
+def current_commit_message() -> str:
+    """取本地 HEAD 的提交说明。
+
+    Windows 上 subprocess 默认按 GBK 解码，遇到中文提交信息会抛
+    UnicodeDecodeError，所以显式指定 utf-8 并设 errors='replace' 兜底。
+    """
+    try:
+        p = subprocess.run(
+            ["git", "log", "-1", "--pretty=%B"],
+            cwd=str(ROOT), capture_output=True, timeout=15,
+        )
+        msg = p.stdout.decode("utf-8", "replace").strip()
+        return msg or "更新"
+    except Exception:  # noqa: BLE001
+        return "更新"
+
+
 def collect_files() -> dict[str, bytes]:
-    """收集要提交的文件。.gitignore 已经排除了不该传的。"""
     p = subprocess.run(
         ["git", "ls-files", "-co", "--exclude-standard"],
         cwd=str(ROOT), capture_output=True, text=True,
@@ -116,19 +132,12 @@ def main() -> int:
         parents = [r.json()["object"]["sha"]]
         print(f"父提交 {parents[0][:8]}")
 
-    msg = (
-        "初始版本：练题台 0.1.0\n\n"
-        "记录算法刷题过程的桌面工作台，洛谷 + Codeforces。\n\n"
-        "- 概览：一年热力图、连续天数、时长推算、最近提交\n"
-        "- 题单：仿洛谷两层结构，可建任意多题单，粘题号批量加\n"
-        "- 比赛：两站赛程合并、倒计时、提醒\n"
-        "- 弱点：雷达图，维度数量跟着知识点走\n"
-        "- 记录：全部提交，按 OJ/状态/题号筛选\n"
-        "- 更新：从 GitHub Releases 检查与自动安装\n"
-        "- 洛谷登录：内嵌浏览器，凭据留在软件自己的目录\n\n"
-        "图表全部用 QPainter 自绘，不依赖 matplotlib/pyecharts。\n\n"
-        "许可：AGPL-3.0"
-    )
+    # 提交信息从本地 git HEAD 取，别在这里写死。
+    # 之前写死成「初始版本」那段，结果每次推上去的提交说明都是同一句，
+    # 后面的改动在 GitHub 上完全看不出来改了什么。
+    msg = current_commit_message()
+    print(f"提交信息: {msg.splitlines()[0] if msg else '(空)'}")
+
     r = s.post(f"{api}/git/commits", json={
         "message": msg,
         "tree": tree_sha,
