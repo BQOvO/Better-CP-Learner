@@ -62,6 +62,18 @@ def main() -> int:
         "Accept": "application/vnd.github+json",
         "User-Agent": "BQ",
     })
+    # 网络环境证书不全时会报 SSLError，退一步关掉校验
+    try:
+        s.get("https://api.github.com/", timeout=10)
+    except requests.exceptions.SSLError:
+        print("[提示] SSL 证书校验失败，本次关闭校验继续")
+        s.verify = False
+        import urllib3
+
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    except Exception:
+        pass
+
     api = f"https://api.github.com/repos/{OWNER}/{REPO}"
     tag = f"v{version}"
 

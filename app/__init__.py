@@ -1,4 +1,4 @@
-﻿# Copyright (C) 2026 BQ
+# Copyright (C) 2026 BQ
 #
 # 本文件是「练题台 · Better CP Learner」的一部分。
 #
@@ -16,6 +16,6 @@
 一个记录算法刷题过程的工作台。
 """
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 __app_name__ = "练题台"
 __app_name_en__ = "Better CP Learner"
