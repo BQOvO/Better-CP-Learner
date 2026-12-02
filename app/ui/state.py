@@ -123,7 +123,47 @@ class AppState(QObject):
 
     @property
     def has_luogu_auth(self) -> bool:
+        """是否「有」洛谷凭据。
+
+        注意这只代表存过 __client_id，不代表它还有效。
+        真正判断能不能用要调 LuoguSource.check_login()。
+        界面上显示登录状态时必须用后者，不然会出现
+        「显示已登录但同步不了」——之前就是这么坑的。
+        """
         return bool(self.luogu_client_id)
+
+    @property
+    def luogu_verified(self) -> bool:
+        """上次验证是否通过。设置页用这个显示状态。"""
+        return self.store.get_setting("luogu_verified", "0") == "1"
+
+    def set_luogu_verified(self, ok: bool) -> None:
+        self.store.set_setting("luogu_verified", "1" if ok else "0")
+
+    def verify_luogu(self) -> tuple[bool, str]:
+        """真的去洛谷验一次登录态。
+
+        返回 (是否有效, 说明)。会顺便把结果记下来。
+        """
+        from app.sources.luogu import LuoguSource
+
+        if not self.luogu_client_id:
+            self.set_luogu_verified(False)
+            return False, "还没登录洛谷"
+
+        src = LuoguSource(self.luogu_uid, self.luogu_cookies)
+        try:
+            ok, msg = src.check_login()
+        except Exception as e:  # noqa: BLE001
+            self.set_luogu_verified(False)
+            return False, f"验证时出错：{e}"
+
+        self.set_luogu_verified(ok)
+        if ok and not self.luogu_uid:
+            uid = src.whoami()
+            if uid:
+                self.luogu_uid = uid
+        return ok, msg
 
     @property
     def last_sync_time(self) -> str:
