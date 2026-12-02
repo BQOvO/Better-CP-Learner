@@ -105,6 +105,11 @@ QScrollArea > QWidget > QWidget {{
 QAbstractScrollArea::viewport {{
     background: {P.bg};
 }}
+/* 内容区一律不要横向滚动条——宽度不够时该换行，不是让人左右拖 */
+QScrollArea QScrollBar:horizontal {{
+    height: 0px;
+    background: transparent;
+}}
 
 QScrollArea, QScrollArea > QWidget > QWidget {{
     background: transparent;

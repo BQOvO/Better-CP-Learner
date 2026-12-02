@@ -1,4 +1,4 @@
-﻿# Copyright (C) 2026 BQ
+# Copyright (C) 2026 BQ
 #
 # 本文件是「练题台 · Better CP Learner」的一部分。
 #
@@ -15,13 +15,26 @@
 
 洛谷没有公开 API。数据藏在页面里的
 `<script id="lentille-context" type="application/json">...</script>` 这个块里。
-不带登录 cookie 时：
-  - 比赛列表能拿到（公开）
-  - 题单列表能拿到（公开）
-  - 题单详情能拿到题号，但题名/难度/标签是空的
-  - 用户提交记录拿不到，必须登录
 
-所以提交记录一定要 cookie。cookie 由内嵌浏览器登录后自动取出。
+实测（2026-12）各接口的真实结构，别再猜了：
+
+题目页 /problem/<pid>
+  data.problem.name        题名        <- 不是 title
+  data.problem.difficulty  难度 1~7
+  data.problem.tags        [1, 31, 83] <- 是 id 数组，不是对象数组
+  未登录也能拿到这些，不需要 cookie
+
+题单页 /training/<id>
+  data.training.name / description
+  data.training.problems   [{pid, name, difficulty, tags, ...}]
+                            <- 条目直接在顶层，没有 problem 包一层
+
+比赛列表 /contest/list
+  data.contests.result[]   {id, name, startTime, endTime, ...}
+                            <- 公开，不需要登录
+
+提交记录 /record/list?user=<uid>
+  必须登录，不带 cookie 返回 401
 """
 
 from __future__ import annotations
@@ -33,8 +46,9 @@ from typing import Any, Optional
 import requests
 
 from app import config as cfg
-from app.core.models import Contest, Problem, Submission, Training
+from app.core.models import Contest, Problem, Submission
 from app.sources.http import get_text, make_session
+from app.sources.luogu_tags import normalize_tags, tag_name_map
 
 BASE = "https://www.luogu.com.cn"
 
@@ -43,18 +57,18 @@ _LENTILLE_RE = re.compile(
     re.DOTALL,
 )
 
-# 洛谷的判题状态 -> 我们的状态
+# 洛谷判题状态码 -> 我们的四态
 VERDICT_MAP = {
-    12: "AC",   # Accepted
-    7: "WA",    # Wrong Answer
-    6: "TLE",   # Time Limit Exceeded
-    4: "MLE",   # Memory Limit Exceeded
-    5: "RE",    # Runtime Error
-    3: "CE",    # Compile Error
-    1: "WA",    # Waiting / Judging 之外的其他
+    12: "AC",
+    7: "WA",
+    6: "TLE",
+    4: "MLE",
+    5: "RE",
+    3: "CE",
     2: "WA",    # Compiling
-    14: "OLE",  # Output Limit Exceeded
-    13: "PE",   # Presentation Error
+    1: "WA",    # Waiting
+    14: "OLE",
+    13: "PE",
 }
 
 STATUS_TEXT = {
@@ -78,22 +92,45 @@ def extract_lentille(html: str) -> Optional[dict[str, Any]]:
         return None
 
 
-def _difficulty_text(raw: Any) -> tuple[str, str]:
+def _difficulty(raw: Any) -> tuple[str, str]:
     """洛谷难度数字 -> (显示名, 原始值)。"""
     try:
         n = int(raw)
     except (TypeError, ValueError):
         return "暂无评定", ""
-    name, _ = cfg.LUOGU_DIFFICULTY.get(n, ("暂无评定", "#8b98a8"))
+    name, _ = cfg.LUOGU_DIFFICULTY.get(n, ("暂无评定", "#98a2b3"))
     return name, str(n)
+
+
+def _problem_from_node(node: dict[str, Any]) -> Optional[Problem]:
+    """把洛谷的题目节点（题目页和题单页共用同一套字段）转成 Problem。"""
+    local_id = node.get("pid") or ""
+    if not local_id:
+        return None
+
+    title = node.get("name") or node.get("title") or ""
+    diff_text, diff_raw = _difficulty(node.get("difficulty"))
+    tags = normalize_tags(node.get("tags"))
+    return Problem(
+        pid=f"luogu-{local_id}",
+        oj="luogu",
+        local_id=local_id,
+        title=title,
+        difficulty=diff_text,
+        difficulty_raw=diff_raw,
+        tags=tags,
+    )
 
 
 class LuoguSource:
     """洛谷抓取。cookie 由外部注入。"""
 
-    def __init__(self, uid: str = "", cookies: Optional[dict[str, str]] = None) -> None:
+    def __init__(self, uid: str = "",
+                 cookies: Optional[dict[str, str]] = None) -> None:
         self.uid = uid.strip()
-        self.session: requests.Session = make_session()
+        self.session: requests.Session = make_session({
+            "Referer": f"{BASE}/",
+        })
         if cookies:
             self.set_cookies(cookies)
 
@@ -115,13 +152,12 @@ class LuoguSource:
         if not self.has_auth():
             return False, "还没登录洛谷"
         try:
-            html = get_text(self.session, f"{BASE}/user/{self.uid}"
-                            if self.uid else f"{BASE}/")
+            html = get_text(self.session, f"{BASE}/")
         except Exception as e:  # noqa: BLE001
             return False, f"网络异常：{e}"
         data = extract_lentille(html)
         if data is None:
-            return False, "洛谷返回的是空壳页面，cookie 可能已过期"
+            return False, "洛谷返回空壳页面，登录可能已过期"
         user = data.get("user")
         if not user:
             return False, "登录态无效，请重新登录"
@@ -131,7 +167,7 @@ class LuoguSource:
         """取当前登录用户的 uid。"""
         try:
             html = get_text(self.session, f"{BASE}/")
-        except Exception:
+        except Exception:  # noqa: BLE001
             return None
         data = extract_lentille(html)
         if not data:
@@ -144,44 +180,46 @@ class LuoguSource:
     # -- 比赛 -------------------------------------------------------------
 
     def fetch_contests(self, pages: int = 3) -> list[Contest]:
-        """比赛列表是公开的，翻几页够用了。"""
+        """比赛列表。公开，不需要登录。"""
         out: list[Contest] = []
         for page in range(1, pages + 1):
             try:
                 html = get_text(self.session, f"{BASE}/contest/list",
                                 params={"page": page})
-            except Exception:
+            except Exception:  # noqa: BLE001
                 break
             data = extract_lentille(html)
             if not data:
                 break
-            block = data.get("data", {}).get("contests", {})
-            results = block.get("result", [])
+            block = ((data.get("data") or {}).get("contests") or {})
+            results = block.get("result") or []
             if not results:
                 break
+
             for row in results:
-                start = int(row.get("startTime", 0))
-                end = int(row.get("endTime", 0))
-                rated_raw = row.get("rated", 0)
+                start = int(row.get("startTime") or 0)
+                end = int(row.get("endTime") or 0)
                 out.append(Contest(
                     oj="luogu",
-                    contest_id=str(row.get("id", "")),
-                    name=row.get("name", ""),
+                    contest_id=str(row.get("id") or ""),
+                    name=row.get("name") or "",
                     start_time=start,
                     duration_seconds=max(0, end - start),
-                    url=f"{BASE}/contest/{row.get('id', '')}",
-                    rated=bool(rated_raw),
+                    url=f"{BASE}/contest/{row.get('id')}",
+                    rated=bool(row.get("rated")),
                     kind=self._contest_kind(row),
-                    problem_count=int(row.get("problemCount", 0)),
+                    problem_count=int(row.get("problemCount") or 0),
                 ))
-            total = block.get("count", 0)
-            if page * block.get("perPage", 20) >= total:
+
+            total = block.get("count") or 0
+            per = block.get("perPage") or 20
+            if page * per >= total:
                 break
         return out
 
     @staticmethod
     def _contest_kind(row: dict[str, Any]) -> str:
-        name = row.get("name", "")
+        name = row.get("name") or ""
         for tag in ("Div.4", "Div.3", "Div.2", "Div.1", "LGR", "GLR",
                     "入门赛", "基础赛", "月赛"):
             if tag in name:
@@ -194,7 +232,7 @@ class LuoguSource:
     # -- 题单 -------------------------------------------------------------
 
     def fetch_training_list(self, category: str = "") -> list[dict[str, Any]]:
-        """题单列表（公开）。返回原始条目。"""
+        """题单列表（公开）。"""
         params = {}
         if category:
             params["type"] = category
@@ -202,97 +240,86 @@ class LuoguSource:
         data = extract_lentille(html)
         if not data:
             return []
-        block = data.get("data", {}).get("trainings", {})
-        return block.get("result", [])
+        block = ((data.get("data") or {}).get("trainings") or {})
+        return block.get("result") or []
 
     def fetch_training_categories(self) -> list[dict[str, str]]:
         html = get_text(self.session, f"{BASE}/training/list")
         data = extract_lentille(html)
         if not data:
             return []
-        return data.get("data", {}).get("categories", [])
+        return (data.get("data") or {}).get("categories") or []
 
     def fetch_training(self, remote_id: str) -> Optional[dict[str, Any]]:
-        """题单详情。带 cookie 时能拿到题名和标签。"""
+        """题单详情。"""
         try:
             html = get_text(self.session, f"{BASE}/training/{remote_id}")
-        except Exception:
+        except Exception:  # noqa: BLE001
             return None
         data = extract_lentille(html)
         if not data:
             return None
-        training = data.get("data", {}).get("training")
-        if not training:
-            return None
-        return training
+        return (data.get("data") or {}).get("training")
 
     def training_to_problems(self, training: dict[str, Any]) -> list[Problem]:
-        """题单详情 -> Problem 列表。"""
+        """题单详情 -> Problem 列表。
+
+        注意：条目直接在 problems[] 顶层，字段跟题目页的 problem 节点一样。
+        """
         out: list[Problem] = []
-        for row in training.get("problems", []) or []:
-            p = row.get("problem") or {}
-            # 未登录时 problem 里只有 pid
-            local_id = p.get("pid") or row.get("pid") or ""
-            if not local_id:
-                continue
-            diff_text, diff_raw = _difficulty_text(p.get("difficulty"))
-            tags = [t.get("name", "") for t in (p.get("tags") or []) if t.get("name")]
-            out.append(Problem(
-                pid=f"luogu-{local_id}",
-                oj="luogu",
-                local_id=local_id,
-                title=p.get("title", ""),
-                difficulty=diff_text,
-                difficulty_raw=diff_raw,
-                tags=tags,
-            ))
+        for row in training.get("problems") or []:
+            # 两种形态都兜一下：直接是题目字段，或者包了一层 problem
+            node = row.get("problem") if isinstance(row.get("problem"), dict) else row
+            p = _problem_from_node(node)
+            if p:
+                out.append(p)
         return out
 
     # -- 题目 -------------------------------------------------------------
 
     def fetch_problem(self, local_id: str) -> Optional[Problem]:
-        """单题详情。带 cookie 才有题名。"""
+        """单题详情。未登录也能拿到题名、难度、标签。"""
         try:
             html = get_text(self.session, f"{BASE}/problem/{local_id}")
-        except Exception:
+        except Exception:  # noqa: BLE001
             return None
+
         data = extract_lentille(html)
         if not data:
             return None
-        node = data.get("data", {}).get("problem")
+
+        payload = data.get("data") or {}
+        node = payload.get("problem")
         if not node:
             return None
 
-        title = node.get("title", "")
-        if not title:
-            # 题名在 translations 里
-            tr = data.get("data", {}).get("translations", {})
-            for lang in ("zh-CN", "zh", "en"):
-                entry = tr.get(lang) if isinstance(tr, dict) else None
-                if entry and entry.get("title"):
-                    title = entry["title"]
-                    break
+        p = _problem_from_node(node)
+        if p is None:
+            return None
 
-        diff_text, diff_raw = _difficulty_text(node.get("difficulty"))
-        tags = [t.get("name", "") for t in (node.get("tags") or []) if t.get("name")]
-        return Problem(
-            pid=f"luogu-{local_id}",
-            oj="luogu",
-            local_id=local_id,
-            title=title,
-            difficulty=diff_text,
-            difficulty_raw=diff_raw,
-            tags=tags,
-        )
+        # 有些题的 name 是空的，退回 translations
+        if not p.title:
+            trans = payload.get("translations") or {}
+            for lang in ("zh-CN", "zh", "en"):
+                entry = trans.get(lang)
+                if isinstance(entry, dict) and entry.get("title"):
+                    p.title = entry["title"]
+                    break
+        return p
+
+    def fetch_problems_batch(self, local_ids: list[str]) -> list[Problem]:
+        """批量抓题。逐题请求，别并发太猛被限流。"""
+        out: list[Problem] = []
+        for lid in local_ids:
+            p = self.fetch_problem(lid)
+            if p:
+                out.append(p)
+        return out
 
     # -- 提交 -------------------------------------------------------------
 
     def fetch_submissions(self, pages: int = 30) -> list[Submission]:
-        """拉用户提交记录。必须登录。
-
-        洛谷的提交记录在 /record/list 页面的 lentille 块里，
-        结构是 records.result[]，每条有 problem.pid 和 status。
-        """
+        """拉用户提交记录。必须登录。"""
         if not self.has_auth():
             raise RuntimeError("洛谷未登录，拿不到提交记录")
         if not self.uid:
@@ -307,34 +334,37 @@ class LuoguSource:
                     self.session, f"{BASE}/record/list",
                     params={"page": page, "user": self.uid},
                 )
-            except Exception:
+            except Exception:  # noqa: BLE001
                 break
+
             data = extract_lentille(html)
             if not data:
                 break
-            block = data.get("data", {}).get("records", {})
-            rows = block.get("result", [])
+
+            block = ((data.get("data") or {}).get("records") or {})
+            rows = block.get("result") or []
             if not rows:
                 break
+
             for row in rows:
                 prob = row.get("problem") or {}
-                local_id = prob.get("pid", "")
+                local_id = prob.get("pid") or ""
                 if not local_id:
                     continue
                 status = row.get("status")
                 verdict = VERDICT_MAP.get(status, "")
                 if not verdict:
                     continue
-                ts = int(row.get("submitTime", 0))
                 out.append(Submission(
                     oj="luogu",
                     local_id=local_id,
                     verdict=verdict,
-                    submitted_at=ts,
-                    title=prob.get("title", ""),
+                    submitted_at=int(row.get("submitTime") or 0),
+                    title=prob.get("name") or "",
                 ))
-            total = block.get("count", 0)
-            per = block.get("perPage", 50)
+
+            total = block.get("count") or 0
+            per = block.get("perPage") or 50
             if page * per >= total:
                 break
         return out

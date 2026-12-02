@@ -1,4 +1,4 @@
-﻿# Copyright (C) 2026 BQ
+# Copyright (C) 2026 BQ
 #
 # 本文件是「练题台 · Better CP Learner」的一部分。
 #
@@ -13,15 +13,27 @@
 # 如果没有，见 <https://www.gnu.org/licenses/>。
 """洛谷登录窗口：内嵌浏览器，登录后自动取 cookie。
 
-这样拿到的登录态是软件自己产生的，不用读系统浏览器的数据，
-也不用用户手动复制字符串。
+几个容易踩的点，都在这儿处理了：
+
+1. QWebEngineProfile 必须有人持着引用。设了父对象还不够——如果父对象
+   是临时控件，profile 会跟着一起没，页面就崩。所以这里挂到 self 上。
+
+2. cookieStore().cookieAdded 只在「新 cookie 被加进来」时触发。如果用户
+   之前登录过、cookie 已经落在 profile 的磁盘里，登录页一打开根本不会有
+   cookieAdded 事件。所以进来先主动 loadAllCookies() 捞一遍。
+
+3. 打包成 exe 后，默认 UA 里会带 "QtWebEngine"，有些站点会挡。手动改成
+   正常 Chrome 的 UA。
+
+4. 判断「登录成功」不能只看跳转。洛谷登录后会跳到首页或个人主页，
+   但用户也可能只是点了个链接。真正的判据是拿到了 __client_id。
 """
 
 from __future__ import annotations
 
 from typing import Optional
 
-from PySide6.QtCore import QUrl, Signal, Qt
+from PySide6.QtCore import QTimer, QUrl, Signal, Qt
 from PySide6.QtWidgets import (
     QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
 )
@@ -30,32 +42,46 @@ from app import config as cfg
 from app.ui.theme import P
 
 LOGIN_URL = "https://www.luogu.com.cn/auth/login"
+HOME_URL = "https://www.luogu.com.cn/"
+
+# 用正常 Chrome 的 UA，别让站点看出是内嵌浏览器
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+)
 
 
 class LuoguLoginDialog(QDialog):
-    """登录成功后，cookies 里会有 __client_id。"""
+    """登录成功后，logged_in 会带上 cookie 字典。"""
 
-    logged_in = Signal(dict)  # {cookie名: 值}
+    logged_in = Signal(dict)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("登录洛谷")
-        self.resize(1000, 720)
+        self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
+        self.resize(1000, 740)
         self.cookies: dict[str, str] = {}
         self._done = False
+        self._profile = None
+        self._view = None
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(14, 12, 14, 12)
         lay.setSpacing(9)
 
         head = QHBoxLayout()
+        head.setSpacing(9)
         tip = QLabel(
-            "在这里正常登录洛谷就行。账号密码由你自己输入，软件只取登录凭证。"
+            "在这里正常登录洛谷就行。账号密码由你自己输入，软件只取登录凭证，"
+            "存在软件自己的目录里，不碰系统浏览器。"
         )
+        tip.setWordWrap(True)
         tip.setStyleSheet(f"color:{P.dim}; font-size:11.5px;")
         head.addWidget(tip, 1)
 
         btn_clear = QPushButton("清空登录态")
+        btn_clear.setToolTip("清掉已经保存的洛谷 cookie，重新登一次")
         btn_clear.clicked.connect(self._clear_profile)
         head.addWidget(btn_clear)
 
@@ -64,93 +90,187 @@ class LuoguLoginDialog(QDialog):
         head.addWidget(btn_close)
         lay.addLayout(head)
 
-        self._view = self._make_view()
-        if self._view is None:
+        self.status = QLabel("正在加载登录页…")
+        self.status.setStyleSheet(f"color:{P.dim2}; font-size:11px;")
+        lay.addWidget(self.status)
+
+        ok = self._build_view()
+        if not ok:
             fail = QLabel(
-                "这台机器上没找到 QtWebEngine 组件，内嵌浏览器起不来。\n"
-                "可以在「设置」里手动粘贴 cookie，或者重装一下依赖。"
+                "这台机器上起不来内嵌浏览器（QtWebEngine 组件不全）。\n\n"
+                "可以退而求其次：在系统浏览器里登录洛谷，按 F12 打开开发者工具，\n"
+                "在 Application → Cookies 里找 __client_id，粘到「设置」页的手动输入框。"
             )
             fail.setAlignment(Qt.AlignCenter)
-            fail.setStyleSheet(f"color:{P.warn}; font-size:12px;")
+            fail.setWordWrap(True)
+            fail.setStyleSheet(f"color:{P.warn}; font-size:12px; line-height:180%;")
             lay.addWidget(fail, 1)
         else:
             lay.addWidget(self._view, 1)
 
-    def _make_view(self):
+        # 等页面稳定后主动捞一次已有 cookie
+        QTimer.singleShot(2500, self._collect_all_cookies)
+
+    # -- 构建浏览器 ------------------------------------------------------
+
+    def _build_view(self) -> bool:
         try:
-            from PySide6.QtWebEngineCore import QWebEngineProfile
+            from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
             from PySide6.QtWebEngineWidgets import QWebEngineView
-            from PySide6.QtWebEngineCore import QWebEngineCookieStore
         except Exception:  # noqa: BLE001
-            return None
+            return False
 
-        view = QWebEngineView()
+        try:
+            # profile 挂 self，保证活到窗口关掉
+            profile = QWebEngineProfile("luogu-session", self)
+            profile.setPersistentStoragePath(
+                str(cfg.browser_data_dir() / "storage")
+            )
+            profile.setCachePath(str(cfg.browser_data_dir() / "cache"))
+            profile.setHttpUserAgent(UA)
+            profile.setPersistentCookiesPolicy(
+                QWebEngineProfile.ForcePersistentCookies
+            )
 
-        # 用独立的持久化 profile，登录态存软件自己的目录，
-        # 跟系统 Edge 完全隔离
-        from PySide6.QtWebEngineCore import QWebEngineProfile
+            dialog = self
 
-        profile = QWebEngineProfile("luogu-session", view)
-        profile.setPersistentStoragePath(str(cfg.browser_data_dir() / "storage"))
-        profile.setCachePath(str(cfg.browser_data_dir() / "cache"))
-        profile.setPersistentCookiesPolicy(
-            QWebEngineProfile.ForcePersistentCookies
-        )
-        view.setPage(self._make_page(profile, view))
-        view.setUrl(QUrl(LOGIN_URL))
-        view.loadFinished.connect(self._on_load)
-        self._profile = profile
-        return view
+            class _Page(QWebEnginePage):
+                def __init__(self, prof, parent) -> None:
+                    super().__init__(prof, parent)
+                    prof.cookieStore().cookieAdded.connect(dialog._on_cookie)
 
-    def _make_page(self, profile, parent):
-        from PySide6.QtWebEngineWidgets import QWebEngineView
-        from PySide6.QtWebEngineCore import QWebEnginePage
+                def javaScriptConsoleMessage(self, level, msg, line, src):  # noqa: D102, N802
+                    # 页面里的 JS 报错刷屏，压掉
+                    pass
 
-        dlg = self
+            view = QWebEngineView(self)
+            view.setPage(_Page(profile, view))
+            view.setUrl(QUrl(LOGIN_URL))
+            view.loadFinished.connect(self._on_load)
 
-        class _Page(QWebEnginePage):
-            def __init__(self, prof, par) -> None:
-                super().__init__(prof, par)
-                prof.cookieStore().cookieAdded.connect(dlg._on_cookie)
+            self._profile = profile
+            self._view = view
+            return True
+        except Exception:  # noqa: BLE001
+            return False
 
-        return _Page(profile, parent)
+    # -- cookie ----------------------------------------------------------
 
     def _on_cookie(self, cookie) -> None:
-        name = bytes(cookie.name()).decode("utf-8", "ignore")
-        value = bytes(cookie.value()).decode("utf-8", "ignore")
-        domain = cookie.domain()
-        if "luogu" not in domain:
+        """新 cookie 加进来时的回调。"""
+        try:
+            name = bytes(cookie.name()).decode("utf-8", "ignore")
+            value = bytes(cookie.value()).decode("utf-8", "ignore")
+            domain = cookie.domain()
+        except Exception:  # noqa: BLE001
             return
-        if name:
-            self.cookies[name] = value
-            if name == "__client_id" and value and not self._done:
-                self._done = True
-                self.logged_in.emit(dict(self.cookies))
 
-    def _on_load(self, ok: bool) -> None:
-        """登录成功后洛谷会跳转，借这个时机检查一次。"""
-        if not ok or not self._view:
+        if "luogu" not in domain or not name:
             return
-        url = self._view.url().toString()
-        if "/auth/login" in url:
-            return
-        # 已经离开登录页，去 profile 里把 cookie 全捞一遍
-        self._collect_cookies()
 
-    def _collect_cookies(self) -> None:
-        if not self._view or self._done:
+        self.cookies[name] = value
+        if name == "__client_id" and value:
+            self._report_success()
+
+    def _collect_all_cookies(self) -> None:
+        """把 profile 里已有的 cookie 全捞一遍。
+
+        cookieAdded 只对「之后新加的」有效，所以磁盘里已有的要靠这个。
+        loadAllCookies() 会异步地把每条 cookie 走一遍 cookieAdded。
+        """
+        if not self._profile or self._done:
             return
         try:
-            store = self._profile.cookieStore()
-            store.loadAllCookies()
+            self._profile.cookieStore().loadAllCookies()
         except Exception:  # noqa: BLE001
             pass
 
+    def _report_success(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        self.status.setText("登录成功，正在保存凭据…")
+        self.status.setStyleSheet(f"color:{P.ok}; font-size:11px;")
+        self.logged_in.emit(dict(self.cookies))
+
+    def _on_load(self, ok: bool) -> None:
+        if not ok:
+            self.status.setText("页面没加载出来，检查一下网络")
+            self.status.setStyleSheet(f"color:{P.warn}; font-size:11px;")
+            return
+
+        url = self._view.url().toString() if self._view else ""
+        self.status.setText("登录成功后会自动跳转，不用手动关窗口")
+        self.status.setStyleSheet(f"color:{P.dim2}; font-size:11px;")
+
+        # 每次加载完都捞一遍，覆盖「cookie 早就存在磁盘里」的情况
+        self._collect_all_cookies()
+
+    # -- 清空 ------------------------------------------------------------
+
     def _clear_profile(self) -> None:
+        if not self._profile:
+            return
         try:
             self._profile.cookieStore().deleteAllCookies()
             self.cookies.clear()
             self._done = False
-            self._view.setUrl(QUrl(LOGIN_URL))
+            self.status.setText("已清空，重新登录一次")
+            self.status.setStyleSheet(f"color:{P.dim}; font-size:11px;")
+            if self._view:
+                self._view.setUrl(QUrl(LOGIN_URL))
         except Exception:  # noqa: BLE001
             pass
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        """收拾干净再关。
+
+        QtWebEngine 的顺序很讲究：
+          1. 先把页面从 view 上摘下来（否则 view 析构时还在用 page）
+          2. 删 page
+          3. 最后才让 profile 被回收
+        顺序错了会有 "Release of profile requested but WebEnginePage
+        still not deleted" 警告，严重时 QtWebEngineProcess 子进程退不出去，
+        整个程序卡在后台。
+        """
+        self._teardown()
+        super().closeEvent(event)
+
+    def reject(self) -> None:  # noqa: N802
+        self._teardown()
+        super().reject()
+
+    def accept(self) -> None:  # noqa: N802
+        self._teardown()
+        super().accept()
+
+    def _teardown(self) -> None:
+        if getattr(self, "_torndown", False):
+            return
+        self._torndown = True
+
+        view = self._view
+        profile = self._profile
+        self._view = None
+        self._profile = None
+
+        if view is not None:
+            try:
+                page = view.page()
+                view.setPage(None)
+                view.setUrl(QUrl("about:blank"))
+                if page is not None:
+                    page.deleteLater()
+                view.deleteLater()
+            except Exception:  # noqa: BLE001
+                pass
+
+        if profile is not None:
+            try:
+                profile.cookieStore().deleteAllCookies()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                profile.deleteLater()
+            except Exception:  # noqa: BLE001
+                pass

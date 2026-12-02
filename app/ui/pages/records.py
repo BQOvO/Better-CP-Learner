@@ -1,4 +1,4 @@
-﻿# Copyright (C) 2026 BQ
+# Copyright (C) 2026 BQ
 #
 # 本文件是「练题台 · Better CP Learner」的一部分。
 #
@@ -11,40 +11,217 @@
 #
 # 你应该已经随本项目收到了 GNU Affero 通用公共许可证的副本。
 # 如果没有，见 <https://www.gnu.org/licenses/>。
-"""记录页：全部提交，可以筛选和搜索。"""
+"""记录页：全部提交，虚拟化渲染。
+
+之前每一条提交都建 5 个 QWidget，5000 条就是两万多个控件，
+刷新一次要四秒。列表正确的做法是「只画看得见的那几十行」——
+数据模型放在内存里，视图按滚动位置取，屏幕外的不建控件。
+
+这里用 QListView + 自绘 delegate：
+  - QAbstractListModel 持有全部记录（纯数据，不建控件）
+  - QStyledItemDelegate 负责把一条记录画成一行
+  - 日期分组做成「头行」，也放进同一个模型里
+"""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import (
+    QAbstractListModel, QModelIndex, QRect, QSize, Qt,
+)
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
-    QComboBox, QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea,
-    QVBoxLayout, QWidget,
+    QComboBox, QHBoxLayout, QLabel, QLineEdit, QListView, QStyle,
+    QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 
+from app import config as cfg
 from app.ui.state import AppState
 from app.ui.theme import P
-from app.ui.widgets.layoututil import clear_layout
-from app.ui.widgets.common import (
-    HLine, OjChip, Panel, SectionTitle, VerdictBadge, make_label,
-)
+
+ROW_HEIGHT = 30
+HEAD_HEIGHT = 26
+
+
+@dataclass
+class Row:
+    """列表里的一行：要么是日期头，要么是一条提交。"""
+
+    kind: str            # "head" / "sub"
+    text: str = ""
+    sub_index: int = -1  # 指向 self.subs
+
+
+class RecordModel(QAbstractListModel):
+    """记录列表的数据模型。"""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.rows: list[Row] = []
+        self.subs: list[Any] = []
+
+    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
+        return 0 if parent.isValid() else len(self.rows)
+
+    def data(self, index: QModelIndex, role: int = Qt.DisplayRole) -> Any:
+        if not index.isValid() or index.row() >= len(self.rows):
+            return None
+        row = self.rows[index.row()]
+        if role == Qt.DisplayRole:
+            if row.kind == "head":
+                return row.text
+            s = self.subs[row.sub_index]
+            return f"{s.local_id} {getattr(s, 'title', '') or ''}"
+        if role == Qt.UserRole:
+            return row
+        if role == Qt.SizeHintRole:
+            return QSize(0, HEAD_HEIGHT if row.kind == "head" else ROW_HEIGHT)
+        return None
+
+    def set_data(self, rows: list[Row], subs: list[Any]) -> None:
+        self.beginResetModel()
+        self.rows = rows
+        self.subs = subs
+        self.endResetModel()
+
+
+class RecordDelegate(QStyledItemDelegate):
+    """把一条记录画成一行。"""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._font = QFont("Microsoft YaHei UI")
+        self._font.setPointSize(9)
+        self._mono = QFont("Consolas")
+        self._mono.setPointSize(8)
+
+    def sizeHint(self, option, index) -> QSize:  # noqa: N802
+        row = index.data(Qt.UserRole)
+        h = HEAD_HEIGHT if row and row.kind == "head" else ROW_HEIGHT
+        return QSize(0, h)
+
+    def paint(self, painter: QPainter, option, index) -> None:  # noqa: N802
+        row = index.data(Qt.UserRole)
+        if row is None:
+            return
+
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = option.rect
+        model: RecordModel = index.model()
+
+        # 选中 / 悬停底色
+        if option.state & QStyle.State_Selected:
+            painter.fillRect(rect, QColor(P.accent_bg))
+        elif option.state & QStyle.State_MouseOver:
+            painter.fillRect(rect, QColor(P.panel2))
+
+        if row.kind == "head":
+            painter.setPen(QColor(P.dim2))
+            f = QFont(self._font)
+            f.setPointSize(8)
+            painter.setFont(f)
+            painter.drawText(
+                rect.adjusted(6, 0, -6, 0),
+                Qt.AlignLeft | Qt.AlignVCenter, row.text,
+            )
+            painter.setPen(QPen(QColor(P.line), 1))
+            painter.drawLine(
+                rect.left() + 6, rect.center().y() + 10,
+                rect.right() - 6, rect.center().y() + 10,
+            )
+            painter.restore()
+            return
+
+        s = model.subs[row.sub_index]
+        y = rect.top()
+        h = rect.height()
+
+        # 时间
+        painter.setPen(QColor(P.dim2))
+        f = QFont(self._font)
+        f.setPointSize(8)
+        painter.setFont(f)
+        t_str = datetime.fromtimestamp(s.submitted_at).strftime("%H:%M")
+        painter.drawText(QRect(rect.left() + 8, y, 38, h),
+                         Qt.AlignLeft | Qt.AlignVCenter, t_str)
+
+        # 状态块
+        label, fg, bg = cfg.VERDICT_STYLE.get(s.verdict, (s.verdict, P.dim, P.panel2))
+        badge = QRect(rect.left() + 50, y + (h - 18) // 2, 36, 18)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(bg))
+        painter.drawRoundedRect(badge, 4, 4)
+        painter.setPen(QColor(fg))
+        f2 = QFont(self._font)
+        f2.setPointSize(7)
+        f2.setBold(True)
+        painter.setFont(f2)
+        painter.drawText(badge, Qt.AlignCenter, label)
+
+        # OJ 小方块
+        oj_rect = QRect(rect.left() + 92, y + (h - 15) // 2, 15, 15)
+        oj_color = P.luogu if s.oj == "luogu" else P.cf
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(oj_color))
+        painter.drawRoundedRect(oj_rect, 3, 3)
+        painter.setPen(QColor("#ffffff"))
+        f3 = QFont(self._font)
+        f3.setPointSize(6)
+        f3.setBold(True)
+        painter.setFont(f3)
+        painter.drawText(oj_rect, Qt.AlignCenter, "洛" if s.oj == "luogu" else "CF")
+
+        # 题号
+        painter.setPen(QColor(P.dim))
+        painter.setFont(self._mono)
+        painter.drawText(QRect(rect.left() + 114, y, 76, h),
+                         Qt.AlignLeft | Qt.AlignVCenter, s.local_id)
+
+        # 题名
+        title = getattr(s, "title", "") or ""
+        if title:
+            painter.setPen(QColor(P.txt))
+            painter.setFont(self._font)
+            avail = rect.width() - 200
+            if avail > 20:
+                metrics = painter.fontMetrics()
+                shown = metrics.elidedText(title, Qt.ElideRight, avail)
+                painter.drawText(QRect(rect.left() + 196, y, avail, h),
+                                 Qt.AlignLeft | Qt.AlignVCenter, shown)
+        else:
+            painter.setPen(QColor(P.dim2))
+            painter.setFont(self._font)
+            painter.drawText(QRect(rect.left() + 196, y, 200, h),
+                             Qt.AlignLeft | Qt.AlignVCenter, "—")
+
+        # 底部分隔线
+        painter.setPen(QPen(QColor(P.line2), 1))
+        painter.drawLine(rect.left() + 8, rect.bottom(),
+                         rect.right() - 8, rect.bottom())
+        painter.restore()
 
 
 class RecordsPage(QWidget):
+    """记录页。"""
+
+    PAGE = 200   # 一次只渲染这么多条，滚动到底自动加
+
     def __init__(self, state: AppState, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.state = state
         self._filter_oj = "全部"
         self._filter_verdict = "全部"
         self._search = ""
+        self._shown = self.PAGE
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(11)
 
-        # 工具条
         bar = QHBoxLayout()
         bar.setSpacing(8)
 
@@ -71,35 +248,55 @@ class RecordsPage(QWidget):
 
         outer.addLayout(bar)
 
-        # 列表
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QScrollArea.NoFrame)
-        body = QWidget()
-        scroll.setWidget(body)
-        self.list_lay = QVBoxLayout(body)
-        self.list_lay.setContentsMargins(0, 0, 8, 0)
-        self.list_lay.setSpacing(0)
-        outer.addWidget(scroll, 1)
+        self.view = QListView()
+        self.view.setUniformItemSizes(False)
+        self.view.setMouseTracking(True)
+        self.view.setSelectionMode(QListView.SingleSelection)
+        self.view.setVerticalScrollMode(QListView.ScrollPerPixel)
+        self.view.setStyleSheet(f"""
+            QListView {{
+                background: {P.panel};
+                border: 1px solid {P.line};
+                border-radius: 8px;
+                padding: 4px 0;
+                outline: none;
+            }}
+        """)
+        self.model = RecordModel(self)
+        self.view.setModel(self.model)
+        self.view.setItemDelegate(RecordDelegate(self))
+        self.view.doubleClicked.connect(self._on_activated)
+        outer.addWidget(self.view, 1)
+
+        self._all_rows: list[Row] = []
+        self._all_subs: list[Any] = []
+
+    # -- 筛选 ------------------------------------------------------------
 
     def _on_search(self, text: str) -> None:
         self._search = text.strip().lower()
-        self._refresh_list()
+        self._shown = self.PAGE
+        self.refresh()
 
     def _on_oj(self, text: str) -> None:
         self._filter_oj = text
-        self._refresh_list()
+        self._shown = self.PAGE
+        self.refresh()
 
     def _on_verdict(self, text: str) -> None:
         self._filter_verdict = text
-        self._refresh_list()
+        self._shown = self.PAGE
+        self.refresh()
+
+    def _on_activated(self, index: QModelIndex) -> None:
+        row = index.data(Qt.UserRole)
+        if row and row.kind == "sub":
+            s = self.model.subs[row.sub_index]
+            self.state.open_problem(s.oj, s.local_id)
+
+    # -- 刷新 ------------------------------------------------------------
 
     def refresh(self) -> None:
-        self._refresh_list()
-
-    def _refresh_list(self) -> None:
-        clear_layout(self.list_lay)
-
         store = self.state.store
         subs = store.get_submissions()
 
@@ -111,76 +308,50 @@ class RecordsPage(QWidget):
         if self._filter_verdict != "全部":
             subs = [s for s in subs if s.verdict == self._filter_verdict]
 
-        probs = store.get_problems({s.pid for s in subs})
-        for s in subs:
+        # 只给要显示的那批补题名，别为几千条都查一遍
+        window = subs[: self._shown]
+        probs = store.get_problems({s.pid for s in window})
+        for s in window:
             p = probs.get(s.pid)
-            if p:
-                s.title = p.title
+            s.title = p.title if p else ""
 
         if self._search:
-            subs = [
-                s for s in subs
+            window = [
+                s for s in window
                 if self._search in s.local_id.lower()
                 or self._search in (s.title or "").lower()
             ]
 
-        self.count_label.setText(f"{len(subs)} 条")
+        self.count_label.setText(
+            f"{len(subs)} 条" + (f"，显示前 {self._shown}" if len(subs) > self._shown else "")
+        )
 
-        if not subs:
-            self.list_lay.addWidget(make_label(
-                "没有符合条件的记录。", P.dim2, 12))
-            self.list_lay.addStretch(1)
+        rows: list[Row] = []
+        if not window:
+            rows.append(Row(kind="head", text="没有符合条件的记录"))
+        else:
+            last_day = ""
+            for i, s in enumerate(window):
+                day = datetime.fromtimestamp(s.submitted_at).strftime("%Y-%m-%d")
+                if day != last_day:
+                    last_day = day
+                    d = datetime.strptime(day, "%Y-%m-%d")
+                    wd = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][d.weekday()]
+                    cnt = sum(
+                        1 for x in window
+                        if datetime.fromtimestamp(x.submitted_at).strftime("%Y-%m-%d") == day
+                    )
+                    rows.append(Row(kind="head", text=f"{day} {wd}　·　{cnt} 条"))
+                rows.append(Row(kind="sub", sub_index=i))
+
+        self.model.set_data(rows, window)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        """滚到底附近就再多加载一批。"""
+        super().wheelEvent(event)
+        if self._shown >= 2000:
             return
-
-        # 按天分组
-        groups: dict[str, list] = {}
-        for s in subs:
-            key = datetime.fromtimestamp(s.submitted_at).strftime("%Y-%m-%d")
-            groups.setdefault(key, []).append(s)
-
-        for day in sorted(groups.keys(), reverse=True)[:60]:
-            day_subs = groups[day]
-            d = datetime.strptime(day, "%Y-%m-%d")
-            weekday = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][d.weekday()]
-
-            head = QLabel(f"{day} {weekday}　·　{len(day_subs)} 条")
-            head.setStyleSheet(
-                f"color:{P.dim2}; font-size:11px; padding:10px 2px 6px 2px;"
-            )
-            self.list_lay.addWidget(head)
-
-            for s in day_subs:
-                row = QWidget()
-                row.setCursor(Qt.PointingHandCursor)
-                row.setStyleSheet(f"QWidget:hover {{ background: {P.panel2}; }}")
-                h = QHBoxLayout(row)
-                h.setContentsMargins(10, 8, 10, 8)
-                h.setSpacing(10)
-
-                t = QLabel(datetime.fromtimestamp(s.submitted_at).strftime("%H:%M"))
-                t.setStyleSheet(f"color:{P.dim2}; font-size:10.5px;")
-                t.setFixedWidth(40)
-                h.addWidget(t)
-
-                h.addWidget(VerdictBadge(s.verdict))
-                h.addWidget(OjChip(s.oj))
-
-                pid = QLabel(s.local_id)
-                pid.setStyleSheet(
-                    f"color:{P.dim}; font-family:Consolas; font-size:11px;"
-                )
-                pid.setFixedWidth(76)
-                h.addWidget(pid)
-
-                name = QLabel(s.title or "—")
-                name.setStyleSheet(f"color:{P.txt}; font-size:12px;")
-                h.addWidget(name, 1)
-
-                row.mouseReleaseEvent = (  # type: ignore[method-assign]
-                    lambda e, o=s.oj, l=s.local_id:
-                    self.state.open_problem(o, l)
-                )
-                self.list_lay.addWidget(row)
-                self.list_lay.addWidget(HLine())
-
-        self.list_lay.addStretch(1)
+        bar = self.view.verticalScrollBar()
+        if bar.value() > bar.maximum() - 200:
+            self._shown += self.PAGE
+            self.refresh()
