@@ -41,9 +41,11 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from typing import Any, Optional
 
 import requests
+from requests.cookies import RequestsCookieJar
 
 from app import config as cfg
 from app.core.models import Contest, Problem, Submission
@@ -51,6 +53,7 @@ from app.sources.http import get_text, make_session
 from app.sources.luogu_tags import normalize_tags, tag_name_map
 
 BASE = "https://www.luogu.com.cn"
+HOST = "www.luogu.com.cn"
 
 _LENTILLE_RE = re.compile(
     r'<script id="lentille-context" type="application/json">(.*?)</script>',
@@ -137,6 +140,13 @@ class LuoguSource:
     def __init__(self, uid: str = "",
                  cookies: Optional[dict[str, str]] = None) -> None:
         self.uid = uid.strip()
+        # 这一次真正在用的 C3VK。调用方可以把它存回去，省得下次冷启动
+        # 拿着一份早就过期的值去撞第一堵墙。
+        self.last_c3vk = ""
+        # 验通过时顺手记下的真实 uid
+        self.last_uid = ""
+        # 调用方有没有给过凭据（跟「jar 里现在有没有」是两回事）
+        self._given = False
         self.session: requests.Session = make_session({
             "Referer": f"{BASE}/",
         })
@@ -145,69 +155,156 @@ class LuoguSource:
 
     def set_cookies(self, cookies: dict[str, str]) -> None:
         for k, v in cookies.items():
-            if v:
+            if not v:
+                continue
+            if k == "C3VK":
+                # 洛谷自己是在 `www.luogu.com.cn`（主机域）下发的。
+                # 如果我们写成 `.luogu.com.cn`，jar 里就会同时躺着两个
+                # 同名 C3VK，Cookie 头里也是两项，服务端取哪个说不准。
+                self.session.cookies.set(k, v, domain=HOST, path="/")
+            else:
                 self.session.cookies.set(k, v, domain=".luogu.com.cn")
+        if cookies.get("__client_id"):
+            self._given = True
 
     def set_uid(self, uid: str) -> None:
         self.uid = uid.strip()
 
     def has_auth(self) -> bool:
-        return bool(self.session.cookies.get("__client_id"))
+        """调用方**给过**凭据没有。
+
+        不能用 jar 里有没有 __client_id 来判断：洛谷给每个访客都会下发一个，
+        我们发一次请求 jar 里就有了。那样 has_auth 永远为真，
+        check_login 也就永远说不出「还没登录」。
+        """
+        return self._given and bool(self.session.cookies.get("__client_id"))
+
+    def is_guest(self) -> bool:
+        """凭据是不是游客票。
+
+        洛谷给每个没登录的访客也发 __client_id、并把 _uid 设成 "0"。
+        所以「有 __client_id」根本不能说明登录过——这曾经让界面上
+        一直显示「已登录」，同步却一条记录也拿不到。
+
+        不知道 _uid 时返回 False（保守：别急着下结论，让 check_login 去问）。
+        """
+        uid = (self.session.cookies.get("_uid") or "").strip()
+        return uid == "0"
 
     # -- 反爬挑战 ---------------------------------------------------------
 
     def get_html(self, path: str, params: Optional[dict] = None,
-                 retries: int = 2) -> str:
+                 retries: int = 3) -> str:
         """带反爬挑战处理的 GET。
 
-        洛谷有时候不直接给页面，而是返回一段 345 字节的脚本，要求
-        「设一个新 C3VK、再请求一次」。requests 不执行 JS，所以这里
-        自己解析那个 C3VK、设进 session、重新请求。
+        洛谷有时候不直接给页面，而是返回一段 345 字节的脚本：
 
-        这个过程最多重试几次，防止对方一直给挑战。
+            <script>var _$x=["\\x64\\x6f\\x63..."];
+            window.open("/", "_self");
+            window[_$x[0]].cookie="C3VK=6e2b31; path=/; max-age=300;"</script>
+
+        requests 不跑 JS，所以这里自己解析那个 C3VK、设进 session、重发。
+
+        两个坑：
+          1. 脚本里的 C3VK 只是「敲门用」的。第二遍真请求时洛谷会在响应头
+             里再下发一个新的 C3VK，requests 会自己覆盖进 jar——最终生效的
+             是那个，不是脚本里这个。所以每次设之前要先清掉旧的，不然 jar
+             里会躺两个同名 C3VK，拼出来的 Cookie 头里也是两项。
+          2. 重试用完要把最后一次的 html 返回出去，不能返回循环外那个
+             第一遍的变量——不然调用方拿到的是挑战脚本本身。
         """
         url = path if path.startswith("http") else f"{BASE}{path}"
+        html = ""
 
-        for attempt in range(retries + 1):
+        for _ in range(retries + 1):
             html = get_text(self.session, url, params=params)
 
             # 页面够长就是正常内容
             if len(html) > _CHALLENGE_MAX_LEN:
+                self._sync_c3vk_from_jar()
                 return html
 
             # 短页面里找挑战
             m = _CHALLENGE_RE.search(html)
             if not m:
-                # 不是挑战也不是正常页面，原样返回让调用方判断
+                # 不是挑战也不是正常页面（比如 401 的登录提示页），
+                # 原样返回让调用方判断
                 return html
 
-            c3 = m.group(1)
-            self.session.cookies.set("C3VK", c3, domain=".luogu.com.cn")
-            # 挑战说过 C3VK 只管 5 分钟，这里只重试一次基本就够
-            continue
+            self._set_c3vk(m.group(1))
+            # 挑战说过 C3VK 只管 5 分钟，中间隔一下，别连着打
+            time.sleep(0.35)
 
         return html
+
+    def _set_c3vk(self, value: str) -> None:
+        """设 C3VK，把同名旧值全部清掉再放一个。
+
+        requests 的 cookie jar 按 (domain, path, name) 存，同一个 C3VK
+        写成 `.luogu.com.cn` 和 `www.luogu.com.cn` 算两条，Cookie 头里
+        就出现两项：
+
+            __client_id=...; C3VK=20e731; _uid=0; C3VK=20e732
+
+        服务端取哪一项是不确定的。这里直接重建 jar，保证只剩一个。
+        """
+        jar = RequestsCookieJar()
+        for c in self.session.cookies:
+            if c.name != "C3VK":
+                jar.set_cookie(c)
+        jar.set("C3VK", value, domain=HOST, path="/")
+        self.session.cookies = jar
+
+    def _sync_c3vk_from_jar(self) -> None:
+        """把 jar 里最新的 C3VK 记下来，存进设置供下次冷启动用。
+
+        同一个 session 里洛谷已经换过好几轮 C3VK 了，存下来的那个
+        下次启动基本一定过期。所以调用方拿到的是「这一次真正在用的」。"""
+        for c in self.session.cookies:
+            if c.name == "C3VK" and c.value:
+                self.last_c3vk = c.value
 
     # -- 登录校验 ---------------------------------------------------------
 
     def check_login(self) -> tuple[bool, str]:
-        """返回 (是否已登录, 说明)。"""
+        """返回 (是否已登录, 说明)。
+
+        判据是 lentille-context 里的 `user`：没登录时是 null，登录后才有
+        uid 和 name。光看有没有 __client_id 不够——游客也有。
+        """
         if not self.has_auth():
             return False, "还没登录洛谷"
+
+        # 先看存着的那张票是不是游客的。洛谷给访客也发 _uid=0，
+        # 这时候页面里的 user 是 null，再往下问就是一句笼统的
+        # 「登录态无效」，很容易被当成「过期了」。
+        if self.is_guest():
+            return False, "存的是游客凭据（没真正登录过），要重新登一次"
+
         try:
             html = self.get_html(f"/")
         except Exception as e:  # noqa: BLE001
             return False, f"网络异常：{e}"
+
+        self._sync_c3vk_from_jar()
         data = extract_lentille(html)
         if data is None:
             return False, "洛谷返回空壳页面，登录可能已过期"
+
         user = data.get("user")
         if not user:
             return False, "登录态无效，请重新登录"
-        return True, user.get("name", "已登录")
+
+        uid = str(user.get("uid") or "").strip()
+        if not uid or uid == "0":
+            # 拿到了 __client_id 但它是游客票
+            return False, "这份凭据是游客的，得重新登录一次"
+
+        self.last_uid = uid
+        return True, user.get("name") or "已登录"
 
     def whoami(self) -> Optional[str]:
-        """取当前登录用户的 uid。"""
+        """取当前登录用户的 uid。拿不到真实 uid 就返回 None。"""
         try:
             html = self.get_html(f"/")
         except Exception:  # noqa: BLE001
@@ -218,7 +315,10 @@ class LuoguSource:
         user = data.get("user")
         if not user:
             return None
-        return str(user.get("uid", "")) or None
+        uid = str(user.get("uid") or "").strip()
+        if not uid or uid == "0":
+            return None
+        return uid
 
     # -- 比赛 -------------------------------------------------------------
 

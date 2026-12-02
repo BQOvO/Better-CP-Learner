@@ -25,8 +25,16 @@
 3. 打包成 exe 后，默认 UA 里会带 "QtWebEngine"，有些站点会挡。手动改成
    正常 Chrome 的 UA。
 
-4. 判断「登录成功」不能只看跳转。洛谷登录后会跳到首页或个人主页，
-   但用户也可能只是点了个链接。真正的判据是拿到了 __client_id。
+4. 判断「登录成功」不能只看有没有 __client_id。**洛谷给每个游客都发
+   一个 __client_id**，登录页一加载它就来了。之前就是靠它判定，结果
+   在用户输密码之前就把「登录成功」报上去了，存进库里的是一张游客票，
+   验证时当然不认，界面就一直显示「凭据已失效」。
+
+   真正的判据是 `_uid`：游客是 "0"，登录后是真实 uid。
+
+5. 上报过一次不等于结束。之前有个 `if self._done: return`，导致真正
+   登录后新来的 cookie 直接被吞掉。现在按 cookie 指纹去重：值变了就
+   再报一次，取最后的那个。
 """
 
 from __future__ import annotations
@@ -65,6 +73,10 @@ class LuoguLoginDialog(QDialog):
         self._done = False
         self._profile = None
         self._view = None
+        # 上一次报给外面的指纹。用来分辨「同一份游客票」和「真登录后的新票」
+        self._reported_sig = ""
+        # 第一次见到的游客 __client_id。登录后这个值会变
+        self._guest_cid = ""
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(14, 12, 14, 12)
@@ -169,8 +181,7 @@ class LuoguLoginDialog(QDialog):
             return
 
         self.cookies[name] = value
-        if name == "__client_id" and value:
-            self._report_success()
+        self._maybe_report()
 
     def _collect_all_cookies(self) -> None:
         """把 profile 里已有的 cookie 全捞一遍。
@@ -178,16 +189,53 @@ class LuoguLoginDialog(QDialog):
         cookieAdded 只对「之后新加的」有效，所以磁盘里已有的要靠这个。
         loadAllCookies() 会异步地把每条 cookie 走一遍 cookieAdded。
         """
-        if not self._profile or self._done:
+        if not self._profile:
             return
         try:
             self._profile.cookieStore().loadAllCookies()
         except Exception:  # noqa: BLE001
             pass
 
-    def _report_success(self) -> None:
-        if self._done:
+    def _maybe_report(self) -> None:
+        """判断现在这份 cookie 是不是「真登录」，是就报上去。
+
+        主判据是 _uid：没登录时洛谷给的 _uid 是 "0"，登录后才是真 uid
+        （一串数字）。只看 __client_id 会把游客票当成登录票。
+
+        兜底判据：万一哪天洛谷不在 cookie 里改 _uid 了，就退一步看
+        「__client_id 变了 + 已经不在登录页」。这一步可能误判，但因为
+        拿到凭据之后会**先验证再保存**，误判的代价只是多弹一句
+        「没验过」，比登完了一直不反应强。
+        """
+        cid = self.cookies.get("__client_id", "")
+        if not cid:
             return
+
+        uid = (self.cookies.get("_uid") or "").strip()
+        if uid and uid != "0":
+            self._report(cid, uid)
+            return
+
+        # 游客票。把第一次见到的那个 id 记下来，后面好比较
+        if not self._guest_cid:
+            self._guest_cid = cid
+
+        url = self._view.url().toString() if self._view else ""
+        off_login = bool(url) and "auth/login" not in url
+        if off_login and cid != self._guest_cid:
+            # id 换了而且已经离开登录页——当成登录了，交给验证去判断
+            self._report(cid, uid or "?")
+            return
+
+        if not self._done:
+            self.status.setText("还没登录，在下面正常登录就行")
+            self.status.setStyleSheet(f"color:{P.dim2}; font-size:11px;")
+
+    def _report(self, cid: str, uid: str) -> None:
+        sig = f"{cid}|{uid}"
+        if sig == self._reported_sig:
+            return
+        self._reported_sig = sig
         self._done = True
         self.status.setText("登录成功，正在保存凭据…")
         self.status.setStyleSheet(f"color:{P.ok}; font-size:11px;")
@@ -215,6 +263,8 @@ class LuoguLoginDialog(QDialog):
             self._profile.cookieStore().deleteAllCookies()
             self.cookies.clear()
             self._done = False
+            self._reported_sig = ""
+            self._guest_cid = ""
             self.status.setText("已清空，重新登录一次")
             self.status.setStyleSheet(f"color:{P.dim}; font-size:11px;")
             if self._view:

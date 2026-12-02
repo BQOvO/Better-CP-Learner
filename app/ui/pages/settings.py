@@ -296,7 +296,7 @@ class SettingsPage(QWidget):
 
         tip = QLabel(
             "内嵌浏览器起不来时的后路：在浏览器里登录洛谷，按 F12 → "
-            "Application → Cookies，把这两个值复制过来"
+            "Application → Cookies，把 __client_id 和 _uid 抄过来"
         )
         tip.setWordWrap(True)
         tip.setStyleSheet(
@@ -313,6 +313,11 @@ class SettingsPage(QWidget):
         self.client_id.setPlaceholderText("__client_id")
         self.client_id.setText(self.state.luogu_client_id)
         h2.addWidget(self.client_id, 1)
+
+        self.uid_cookie = QLineEdit()
+        self.uid_cookie.setPlaceholderText("_uid（登录后是数字，游客是 0）")
+        self.uid_cookie.setText(self.state.luogu_stored_uid)
+        h2.addWidget(self.uid_cookie, 1)
 
         self.c3vk = QLineEdit()
         self.c3vk.setPlaceholderText("C3VK（可以不填）")
@@ -512,6 +517,16 @@ class SettingsPage(QWidget):
                 f'<span style="color:{P.dim2}; font-size:10.5px;">'
                 f'上次验证是通过的。同步时提示失效的话，点「登录 / 重新登录」再来一次</span>'
             )
+        elif self.state.luogu_is_guest:
+            # 存下来的 _uid 是 0：这是洛谷发给没登录的人的游客票，
+            # 长得跟真凭据一模一样，但它什么也拿不到
+            self.luogu_status.setText(
+                f'<span style="color:{P.warn}; font-weight:600;">'
+                f'⚠ 存的是游客凭据</span><br>'
+                f'<span style="color:{P.warn}; font-size:10.5px;">'
+                f'洛谷给没登录的访客也会发一份凭据，但它拿不到任何数据。'
+                f'点下面的「登录 / 重新登录」真登一次</span>'
+            )
         elif st == "unknown":
             self.luogu_status.setText(
                 f'<span style="color:{P.accent}; font-weight:600;">'
@@ -538,24 +553,33 @@ class SettingsPage(QWidget):
 
         def on_login(cookies: dict[str, str]) -> None:
             cid = cookies.get("__client_id", "")
-            c3 = cookies.get("C3VK", "")
+            uid = (cookies.get("_uid") or "").strip()
             if not cid:
                 return
-            self.state.luogu_client_id = cid
-            self.state.luogu_c3vk = c3
-            self.client_id.setText(cid)
-            self.c3vk.setText(c3)
+            if uid == "0":
+                # 游客票。窗口留着让人继续登，别把这张存进去
+                QMessageBox.information(
+                    self, "还没登录",
+                    "窗口里还没登录成功。登进去之后会自动保存，不用手动关窗口。"
+                )
+                return
 
-            # 关键：拿到 cookie 不等于能用，必须真的去洛谷验一次。
-            # 之前这里只存不验，结果界面显示「已登录」但同步拿不到数据。
+            # 关键顺序：先拿这份 cookie 去验，验过了才写进设置。
+            # 以前是先存后验，验不过就留下一个坏凭据，
+            # 界面从此一直喊「凭据已失效」。
             self.luogu_status.setText("正在验证登录态…")
             from PySide6.QtWidgets import QApplication
 
             QApplication.processEvents()
-            ok, msg = self.state.verify_luogu()
+            ok, msg, src = self.state.verify_luogu_with(cookies, uid)
 
             if ok:
-                # 验证里会顺手把 uid 补上，输入框得跟着变
+                self.state.commit_luogu(cookies, src)
+                self.state.set_luogu_verified(True)
+                self.client_id.setText(self.state.luogu_client_id)
+                self.c3vk.setText(self.state.luogu_c3vk)
+                if not self.state.luogu_uid:
+                    self.state.luogu_uid = src.last_uid or uid
                 self.luogu_uid.setText(self.state.luogu_uid)
                 self._refresh_luogu_status()
                 QMessageBox.information(
@@ -564,13 +588,13 @@ class SettingsPage(QWidget):
                 )
                 dlg.accept()
             else:
-                # cookie 拿到了但用不了，把窗口留着让用户再试
+                # 没存，库里的还是原来那份
                 self._refresh_luogu_status()
                 QMessageBox.warning(
                     self, "登录好像没成",
                     f"拿到了登录信息，但洛谷那边不认：{msg}\n\n"
-                    f"再登一次试试。如果一直这样，可能是洛谷的风控拦了，"
-                    f"把现象告诉我。"
+                    f"这次没有保存，设置里还是原来那份凭据。"
+                    f"在窗口里再登一次试试。"
                 )
 
         dlg.logged_in.connect(on_login)
@@ -579,6 +603,7 @@ class SettingsPage(QWidget):
     def _logout_luogu(self) -> None:
         self.state.luogu_client_id = ""
         self.state.luogu_c3vk = ""
+        self.state.luogu_stored_uid = ""
         self.state.clear_luogu_verified()
         self.client_id.clear()
         self.c3vk.clear()
@@ -605,8 +630,20 @@ class SettingsPage(QWidget):
             )
 
     def _save_luogu_manual(self) -> None:
-        self.state.luogu_client_id = self.client_id.text().strip()
+        cid = self.client_id.text().strip()
+        uid_cookie = self.uid_cookie.text().strip()
+        if cid and uid_cookie == "0":
+            QMessageBox.warning(
+                self, "这是游客凭据",
+                "你复制过来的 _uid 是 0，说明那份 cookie 是没登录时洛谷发的，"
+                "拿不到任何提交记录。\n\n"
+                "先在浏览器里登录洛谷，再重新复制一次。"
+            )
+            return
+
+        self.state.luogu_client_id = cid
         self.state.luogu_c3vk = self.c3vk.text().strip()
+        self.state.luogu_stored_uid = uid_cookie
         # 换了凭据就回到「没验过」，别让上一次的结论继续挂着
         self.state.clear_luogu_verified()
         self._refresh_luogu_status()
@@ -818,6 +855,7 @@ class SettingsPage(QWidget):
         self.cf_handle.setText(self.state.cf_handle)
         self.luogu_uid.setText(self.state.luogu_uid)
         self.client_id.setText(self.state.luogu_client_id)
+        self.uid_cookie.setText(self.state.luogu_stored_uid)
         self.c3vk.setText(self.state.luogu_c3vk)
         self._refresh_cf_status()
         self._refresh_luogu_status()
