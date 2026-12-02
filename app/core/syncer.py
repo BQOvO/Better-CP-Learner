@@ -138,14 +138,22 @@ class Syncer:
         src = LuoguSource(uid, cookies)
 
         if not src.has_auth():
-            result.errors.append("洛谷还没登录")
+            result.errors.append(
+                "洛谷还没登录。去「设置」页点「登录洛谷」，"
+                "在弹出来的窗口里登录一次。"
+            )
             return result
 
         if progress:
             progress("正在验证洛谷登录态…", 10)
         ok, msg = src.check_login()
         if not ok:
-            result.errors.append(f"洛谷登录态无效：{msg}")
+            # 区分一下：是根本没登，还是登过但过期了
+            hint = (
+                "洛谷的登录态每过一段时间就会失效，重新登录一次就好。"
+                "如果反复失败，可能是洛谷改版了，把现象告诉我。"
+            )
+            result.errors.append(f"洛谷登录态无效（{msg}）。\n{hint}")
             return result
 
         if not src.uid:

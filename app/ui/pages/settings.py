@@ -230,6 +230,11 @@ class SettingsPage(QWidget):
         btn_login.clicked.connect(self._login_luogu)
         row.right.addWidget(btn_login)
 
+        btn_verify = QPushButton("验证")
+        btn_verify.setToolTip("真的去洛谷试一次，确认凭据还有效")
+        btn_verify.clicked.connect(self._verify_luogu)
+        row.right.addWidget(btn_verify)
+
         btn_logout = QPushButton("退出登录")
         btn_logout.clicked.connect(self._logout_luogu)
         row.right.addWidget(btn_logout)
@@ -422,7 +427,20 @@ class SettingsPage(QWidget):
     # -- 洛谷回调 --------------------------------------------------------
 
     def _refresh_luogu_status(self) -> None:
-        if self.state.has_luogu_auth:
+        """显示登录状态。
+
+        关键是：不能只看「存了没存 __client_id」，得看上次验证的结果。
+        之前只判断有没有值，结果 cookie 早就失效了界面还显示已登录，
+        点同步才发现没数据。
+        """
+        if not self.state.luogu_client_id:
+            self.luogu_status.setText(
+                f'<span style="color:{P.dim2};">○ 未登录</span>　'
+                f'登录后才能同步洛谷的提交记录'
+            )
+            return
+
+        if self.state.luogu_verified:
             uid = self.state.luogu_uid or "（uid 未填）"
             self.luogu_status.setText(
                 f'<span style="color:{P.ok}; font-weight:600;">● 已登录</span>'
@@ -430,12 +448,16 @@ class SettingsPage(QWidget):
             )
         else:
             self.luogu_status.setText(
-                f'<span style="color:{P.dim2};">○ 未登录</span>　'
-                f'登录后才能同步洛谷的提交记录'
+                f'<span style="color:{P.warn}; font-weight:600;">'
+                f'⚠ 凭据已失效</span>　'
+                f'存过登录信息，但洛谷那边不认了，得重新登录一次。'
+                f'<br><span style="color:{P.dim2}; font-size:10px;">'
+                f'洛谷的登录态是有期限的，过期后要重新登。'
+                f'另外洛谷有反爬拦截，之前因为这个抓不到数据，已经修好了。'
+                f'</span>'
             )
 
     def _login_luogu(self) -> None:
-        from app.sources.luogu import LuoguSource
         from app.ui.pages.login_dialog import LuoguLoginDialog
 
         dlg = LuoguLoginDialog(self)
@@ -450,21 +472,30 @@ class SettingsPage(QWidget):
             self.client_id.setText(cid)
             self.c3vk.setText(c3)
 
-            try:
-                src = LuoguSource("", {"__client_id": cid, "C3VK": c3})
-                uid = src.whoami()
-                if uid:
-                    self.state.luogu_uid = uid
-                    self.luogu_uid.setText(uid)
-            except Exception:  # noqa: BLE001
-                pass
+            # 关键：拿到 cookie 不等于能用，必须真的去洛谷验一次。
+            # 之前这里只存不验，结果界面显示「已登录」但同步拿不到数据。
+            self.luogu_status.setText("正在验证登录态…")
+            from PySide6.QtWidgets import QApplication
 
-            self._refresh_luogu_status()
-            QMessageBox.information(
-                self, "登录好了",
-                "洛谷登录态已经拿到了，可以点「同步数据」了。"
-            )
-            dlg.accept()
+            QApplication.processEvents()
+            ok, msg = self.state.verify_luogu()
+
+            if ok:
+                self._refresh_luogu_status()
+                QMessageBox.information(
+                    self, "登录好了",
+                    f"洛谷登录态验证通过（{msg}）。可以点「同步数据」了。"
+                )
+                dlg.accept()
+            else:
+                # cookie 拿到了但用不了，把窗口留着让用户再试
+                self._refresh_luogu_status()
+                QMessageBox.warning(
+                    self, "登录好像没成",
+                    f"拿到了登录信息，但洛谷那边不认：{msg}\n\n"
+                    f"再登一次试试。如果一直这样，可能是洛谷的风控拦了，"
+                    f"把现象告诉我。"
+                )
 
         dlg.logged_in.connect(on_login)
         dlg.exec()
@@ -472,9 +503,30 @@ class SettingsPage(QWidget):
     def _logout_luogu(self) -> None:
         self.state.luogu_client_id = ""
         self.state.luogu_c3vk = ""
+        self.state.set_luogu_verified(False)
         self.client_id.clear()
         self.c3vk.clear()
         self._refresh_luogu_status()
+
+    def _verify_luogu(self) -> None:
+        """真的去洛谷试一次。"""
+        self.luogu_status.setText("正在验证…")
+        self.luogu_status.setStyleSheet("font-size:11.5px;")
+        from PySide6.QtWidgets import QApplication
+
+        QApplication.processEvents()
+
+        ok, msg = self.state.verify_luogu()
+        self._refresh_luogu_status()
+        if ok:
+            QMessageBox.information(
+                self, "验证通过", f"洛谷登录态有效：{msg}"
+            )
+        else:
+            QMessageBox.warning(
+                self, "验证没通过",
+                f"{msg}\n\n可能是 cookie 过期了，重新登录一次就好。"
+            )
 
     def _save_luogu_manual(self) -> None:
         self.state.luogu_client_id = self.client_id.text().strip()

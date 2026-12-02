@@ -57,6 +57,15 @@ _LENTILLE_RE = re.compile(
     re.DOTALL,
 )
 
+# 洛谷的反爬挑战脚本长这样（约 345 字节）：
+#   <script>var _$xx=["\x64\x6f\x63..."];
+#   window.open("/", "_self");
+#   window[_$xx[0]].cookie="C3VK=138331; path=/; max-age=300;"</script>
+# 意思是「先设这个 C3VK，再重新来一次」。requests 不会跑 JS，
+# 所以得自己解析出来设上，再请求一遍。
+_CHALLENGE_RE = re.compile(r'cookie="C3VK=([0-9a-fA-F]+)')
+_CHALLENGE_MAX_LEN = 2000   # 挑战脚本很短，超过这个长度就不当它是挑战
+
 # 洛谷判题状态码 -> 我们的四态
 VERDICT_MAP = {
     12: "AC",
@@ -145,6 +154,40 @@ class LuoguSource:
     def has_auth(self) -> bool:
         return bool(self.session.cookies.get("__client_id"))
 
+    # -- 反爬挑战 ---------------------------------------------------------
+
+    def get_html(self, path: str, params: Optional[dict] = None,
+                 retries: int = 2) -> str:
+        """带反爬挑战处理的 GET。
+
+        洛谷有时候不直接给页面，而是返回一段 345 字节的脚本，要求
+        「设一个新 C3VK、再请求一次」。requests 不执行 JS，所以这里
+        自己解析那个 C3VK、设进 session、重新请求。
+
+        这个过程最多重试几次，防止对方一直给挑战。
+        """
+        url = path if path.startswith("http") else f"{BASE}{path}"
+
+        for attempt in range(retries + 1):
+            html = get_text(self.session, url, params=params)
+
+            # 页面够长就是正常内容
+            if len(html) > _CHALLENGE_MAX_LEN:
+                return html
+
+            # 短页面里找挑战
+            m = _CHALLENGE_RE.search(html)
+            if not m:
+                # 不是挑战也不是正常页面，原样返回让调用方判断
+                return html
+
+            c3 = m.group(1)
+            self.session.cookies.set("C3VK", c3, domain=".luogu.com.cn")
+            # 挑战说过 C3VK 只管 5 分钟，这里只重试一次基本就够
+            continue
+
+        return html
+
     # -- 登录校验 ---------------------------------------------------------
 
     def check_login(self) -> tuple[bool, str]:
@@ -152,7 +195,7 @@ class LuoguSource:
         if not self.has_auth():
             return False, "还没登录洛谷"
         try:
-            html = get_text(self.session, f"{BASE}/")
+            html = self.get_html(f"/")
         except Exception as e:  # noqa: BLE001
             return False, f"网络异常：{e}"
         data = extract_lentille(html)
@@ -166,7 +209,7 @@ class LuoguSource:
     def whoami(self) -> Optional[str]:
         """取当前登录用户的 uid。"""
         try:
-            html = get_text(self.session, f"{BASE}/")
+            html = self.get_html(f"/")
         except Exception:  # noqa: BLE001
             return None
         data = extract_lentille(html)
@@ -184,7 +227,7 @@ class LuoguSource:
         out: list[Contest] = []
         for page in range(1, pages + 1):
             try:
-                html = get_text(self.session, f"{BASE}/contest/list",
+                html = self.get_html(f"/contest/list",
                                 params={"page": page})
             except Exception:  # noqa: BLE001
                 break
@@ -236,7 +279,7 @@ class LuoguSource:
         params = {}
         if category:
             params["type"] = category
-        html = get_text(self.session, f"{BASE}/training/list", params=params)
+        html = self.get_html(f"/training/list", params=params)
         data = extract_lentille(html)
         if not data:
             return []
@@ -244,7 +287,7 @@ class LuoguSource:
         return block.get("result") or []
 
     def fetch_training_categories(self) -> list[dict[str, str]]:
-        html = get_text(self.session, f"{BASE}/training/list")
+        html = self.get_html(f"/training/list")
         data = extract_lentille(html)
         if not data:
             return []
@@ -253,7 +296,7 @@ class LuoguSource:
     def fetch_training(self, remote_id: str) -> Optional[dict[str, Any]]:
         """题单详情。"""
         try:
-            html = get_text(self.session, f"{BASE}/training/{remote_id}")
+            html = self.get_html(f"/training/{remote_id}")
         except Exception:  # noqa: BLE001
             return None
         data = extract_lentille(html)
@@ -280,7 +323,7 @@ class LuoguSource:
     def fetch_problem(self, local_id: str) -> Optional[Problem]:
         """单题详情。未登录也能拿到题名、难度、标签。"""
         try:
-            html = get_text(self.session, f"{BASE}/problem/{local_id}")
+            html = self.get_html(f"/problem/{local_id}")
         except Exception:  # noqa: BLE001
             return None
 
@@ -330,8 +373,7 @@ class LuoguSource:
         out: list[Submission] = []
         for page in range(1, pages + 1):
             try:
-                html = get_text(
-                    self.session, f"{BASE}/record/list",
+                html = self.get_html(f"/record/list",
                     params={"page": page, "user": self.uid},
                 )
             except Exception:  # noqa: BLE001
