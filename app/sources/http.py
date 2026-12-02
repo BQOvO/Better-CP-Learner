@@ -1,4 +1,4 @@
-﻿# Copyright (C) 2026 BQ
+# Copyright (C) 2026 BQ
 #
 # 本文件是「练题台 · Better CP Learner」的一部分。
 #
@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from typing import Any, Optional
 
@@ -47,13 +48,18 @@ def get_json(
     params: Optional[dict[str, Any]] = None,
     timeout: int = DEFAULT_TIMEOUT,
 ) -> Any:
-    """GET 一个 JSON，带重试。"""
+    """GET 一个 JSON，带重试。
+
+    注意：洛谷的部分接口会在响应体开头带 UTF-8 BOM（\\ufeff），
+    直接 r.json() 在部分版本上会炸，所以手动去掉 BOM 再解析。
+    """
     last: Optional[Exception] = None
     for attempt in range(MAX_RETRY):
         try:
             r = session.get(url, params=params, timeout=timeout)
             r.raise_for_status()
-            return r.json()
+            text = r.text.lstrip("\ufeff")
+            return json.loads(text)
         except Exception as e:  # noqa: BLE001
             last = e
             if attempt < MAX_RETRY - 1:

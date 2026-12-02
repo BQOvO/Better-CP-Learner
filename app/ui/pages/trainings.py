@@ -1,4 +1,4 @@
-# Copyright (C) 2026 BQ
+﻿# Copyright (C) 2026 BQ
 #
 # 本文件是「练题台 · Better CP Learner」的一部分。
 #
@@ -391,6 +391,7 @@ class TrainingsPage(QWidget):
         # -- 卡片墙 --
         self.wall_scroll = QScrollArea()
         self.wall_scroll.setWidgetResizable(True)
+        self.wall_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.wall_scroll.setFrameShape(QScrollArea.NoFrame)
         self.wall_body = QWidget()
         self.wall_scroll.setWidget(self.wall_body)
@@ -411,6 +412,7 @@ class TrainingsPage(QWidget):
         # -- 详情 --
         self.detail_scroll = QScrollArea()
         self.detail_scroll.setWidgetResizable(True)
+        self.detail_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.detail_scroll.setFrameShape(QScrollArea.NoFrame)
         self.detail_body = QWidget()
         self.detail_scroll.setWidget(self.detail_body)

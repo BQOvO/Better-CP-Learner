@@ -1,4 +1,4 @@
-﻿# Copyright (C) 2026 BQ
+# Copyright (C) 2026 BQ
 #
 # 本文件是「练题台 · Better CP Learner」的一部分。
 #
@@ -165,7 +165,7 @@ class Syncer:
         result.luogu_submissions = len(subs)
 
         if progress:
-            progress("正在拉洛谷比赛…", 75)
+            progress("正在拉洛谷比赛…", 70)
         try:
             contests = src.fetch_contests(pages=3)
             self.store.upsert_contests(contests)
@@ -173,9 +173,51 @@ class Syncer:
         except Exception as e:  # noqa: BLE001
             result.errors.append(f"洛谷比赛拉取失败：{e}")
 
+        # 补题名、难度、标签。只补库里还没有的，别每次都全抓一遍
+        if progress:
+            progress("正在补题目信息…", 82)
+        try:
+            filled = self._fill_luogu_problems(src, subs, progress)
+            result.problems_cached = filled
+        except Exception as e:  # noqa: BLE001
+            result.errors.append(f"洛谷题目信息补全失败：{e}")
+
         if progress:
             progress("完成", 100)
         return result
+
+    def _fill_luogu_problems(self, src: LuoguSource,
+                             subs: list[Submission],
+                             progress: Optional[Progress] = None) -> int:
+        """给洛谷提交里出现过的题补上题名/难度/标签。
+
+        洛谷单题页要逐题请求，所以只补「库里没有」的，而且设个上限，
+        免得第一次同步就卡在那儿一两分钟。
+        """
+        need = sorted({s.pid for s in subs})
+        have = set(self.store.get_problems(need).keys())
+        missing = [pid for pid in need if pid not in have]
+        if not missing:
+            return len(have)
+
+        MAX_FETCH = 300        # 一次同步最多补这么多
+        done = 0
+        total = min(len(missing), MAX_FETCH)
+
+        for i, pid in enumerate(missing[:MAX_FETCH]):
+            local_id = pid.split("-", 1)[1] if "-" in pid else pid
+            try:
+                p = src.fetch_problem(local_id)
+            except Exception:  # noqa: BLE001
+                p = None
+            if p:
+                self.store.upsert_problem(p)
+                done += 1
+            if progress and i % 10 == 0:
+                pct = 82 + int(16 * (i / max(1, total)))
+                progress(f"补题目信息 {i + 1}/{total}", pct)
+
+        return len(have) + done
 
     # -- 题单 -------------------------------------------------------------
 

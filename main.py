@@ -1,4 +1,4 @@
-﻿# Copyright (C) 2026 BQ
+# Copyright (C) 2026 BQ
 #
 # 本文件是「练题台 · Better CP Learner」的一部分。
 #
@@ -54,6 +54,22 @@ def main() -> int:
     setup_logging()
     sys.excepthook = excepthook
     log = logging.getLogger("main")
+
+    # 打包后自检：只跑内嵌浏览器检查，结果写文件后退出
+    from app import selftest
+
+    if selftest.selftest_requested():
+        log.info("进入自检模式")
+        try:
+            from PySide6 import QtWebEngineWidgets  # noqa: F401
+            from PySide6.QtCore import Qt
+            from PySide6.QtWidgets import QApplication
+
+            QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
+        except ImportError:
+            pass
+        return selftest.run_webengine_selftest()
+
     log.info("启动 %s %s", cfg.APP_NAME, cfg.VERSION)
 
     # QtWebEngine 必须在 QApplication 之前初始化

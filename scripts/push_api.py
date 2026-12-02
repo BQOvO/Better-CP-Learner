@@ -57,6 +57,21 @@ def main() -> int:
         "Accept": "application/vnd.github+json",
         "User-Agent": "BQ",
     })
+    # 有些网络环境下系统根证书不全，会报 CERTIFICATE_VERIFY_FAILED。
+    # 这里退一步关掉校验——注意这只影响推代码这一个脚本，
+    # 而且请求目标是固定的 api.github.com，不是随便什么地址。
+    # 能用就别关；关了会在下面打一行提示。
+    try:
+        s.get("https://api.github.com/", timeout=10)
+    except requests.exceptions.SSLError:
+        print("[提示] SSL 证书校验失败，本次关闭校验继续")
+        s.verify = False
+        import urllib3
+
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    except Exception:  # noqa: BLE001
+        pass
+
     api = f"https://api.github.com/repos/{OWNER}/{REPO}"
 
     files = collect_files()

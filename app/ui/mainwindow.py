@@ -11,14 +11,24 @@
 #
 # 你应该已经随本项目收到了 GNU Affero 通用公共许可证的副本。
 # 如果没有，见 <https://www.gnu.org/licenses/>。
-"""主窗口：顶部栏 + 页签 + 页面容器。"""
+"""主窗口。
+
+无边框窗口，自己画标题栏和左上角 logo，导航放在左边一列。
+这是大多数现代桌面工具的样子：没有系统标题条，自己控制整块区域。
+
+无边框带来的代价：拖动、缩放、最大化都得自己实现，所以下面有一整套
+WindowMover 处理这些。按住标题栏拖、拖边角缩放、双击最大化。
+"""
 
 from __future__ import annotations
 
 from typing import Optional
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QBrush, QColor, QCursor, QFont, QIcon, QLinearGradient, QPainter,
+    QPainterPath, QPen, QPixmap,
+)
 from PySide6.QtWidgets import (
     QButtonGroup, QFrame, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
     QPushButton, QStackedWidget, QVBoxLayout, QWidget,
@@ -27,101 +37,292 @@ from PySide6.QtWidgets import (
 from app import config as cfg
 from app.ui.state import AppState
 from app.ui.theme import P, STYLESHEET
-from app.ui.widgets.common import Card, HLine
+
+# 拖边框缩放时，离边多近算「抓住边了」
+RESIZE_MARGIN = 6
 
 
-def make_logo_pixmap(size: int = 32) -> QPixmap:
-    """画一个渐变方块 + 「练」字当图标。"""
-    pm = QPixmap(size * 2, size * 2)
+def make_logo_pixmap(size: int = 32, rounded: bool = True) -> QPixmap:
+    """渐变方块 + 「练」字。"""
+    pm = QPixmap(int(size * 2), int(size * 2))
     pm.setDevicePixelRatio(2.0)
     pm.fill(Qt.transparent)
     painter = QPainter(pm)
     painter.setRenderHint(QPainter.Antialiasing)
-    from PySide6.QtCore import QRectF
-    from PySide6.QtGui import QBrush, QFont, QLinearGradient
 
     grad = QLinearGradient(0, 0, size, size)
     grad.setColorAt(0, QColor(P.accent))
     grad.setColorAt(1, QColor(P.accent2))
     painter.setBrush(QBrush(grad))
     painter.setPen(Qt.NoPen)
-    painter.drawRoundedRect(QRectF(0, 0, size, size), size * 0.24, size * 0.24)
+    if rounded:
+        painter.drawRoundedRect(
+            QRect(0, 0, size, size), size * 0.26, size * 0.26
+        )
+    else:
+        painter.drawRect(QRect(0, 0, size, size))
 
     painter.setPen(QColor("#ffffff"))
     f = QFont("Microsoft YaHei UI")
-    f.setPixelSize(int(size * 0.56))
+    f.setPixelSize(int(size * 0.54))
     f.setBold(True)
     painter.setFont(f)
-    painter.drawText(QRectF(0, 0, size, size), Qt.AlignCenter, "练")
+    painter.drawText(QRect(0, 0, size, size), Qt.AlignCenter, "练")
     painter.end()
     return pm
 
 
-class TabButton(QPushButton):
-    """页签按钮。
+class NavButton(QPushButton):
+    """左侧导航项。
 
-    注意：千万别重写 nextCheckState()。QButtonGroup 的互斥是靠 Qt 在点击时
-    调 nextCheckState() 来「先取消同组其他按钮、再选中自己」的，
-    一旦把它改成空实现，互斥就失效，点过的页签会全部保持选中状态。
-    页签本来也不能取消选中，所以这里只需要保证「点已选中的那个不取消」——
-    用 setAutoExclusive 交给 QButtonGroup 处理就行。
+    左边一条 3px 高亮，选中时底色变浅、文字变蓝。比顶部页签更像工具软件。
     """
 
-    def __init__(self, text: str, parent: Optional[QWidget] = None) -> None:
-        super().__init__(text, parent)
+    def __init__(self, text: str, icon_char: str = "",
+                 parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._text = text
+        self._icon = icon_char
         self.setCheckable(True)
         self.setCursor(Qt.PointingHandCursor)
-        self.setFlat(True)
-        self._refresh_style()
-        self.toggled.connect(lambda _: self._refresh_style())
+        self.setFixedHeight(38)
+        self.setStyleSheet("border: none; background: transparent;")
+        self.toggled.connect(lambda _: self.update())
 
-    def _refresh_style(self) -> None:
-        checked = self.isChecked()
-        color = P.accent if checked else P.dim
-        border = f"2px solid {P.accent}" if checked else "2px solid transparent"
-        weight = "600" if checked else "400"
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = self.rect()
+        on = self.isChecked()
+        hover = self.underMouse()
+
+        if on:
+            painter.setBrush(QBrush(QColor(P.accent_bg)))
+            painter.setPen(Qt.NoPen)
+            painter.drawRoundedRect(rect.adjusted(0, 1, 0, -1), 7, 7)
+            # 左侧竖条
+            painter.setBrush(QBrush(QColor(P.accent)))
+            painter.drawRoundedRect(rect.left(), rect.top() + 9, 3, rect.height() - 18, 1.5, 1.5)
+        elif hover:
+            painter.setBrush(QBrush(QColor(P.panel2)))
+            painter.setPen(Qt.NoPen)
+            painter.drawRoundedRect(rect.adjusted(0, 1, 0, -1), 7, 7)
+
+        painter.setPen(QColor(P.accent if on else P.txt if hover else P.dim))
+        f = QFont(painter.font())
+        f.setPointSize(10)
+        f.setBold(on)
+        painter.setFont(f)
+        painter.drawText(rect.adjusted(20, 0, -10, 0), Qt.AlignLeft | Qt.AlignVCenter,
+                         self._text)
+        painter.end()
+
+
+class TitleBar(QWidget):
+    """自绘标题栏。按住能拖窗口，双击最大化。"""
+
+    def __init__(self, window: "MainWindow") -> None:
+        super().__init__(window)
+        self.win = window
+        self.setFixedHeight(46)
+        self.setObjectName("titleBar")
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(16, 0, 8, 0)
+        lay.setSpacing(10)
+
+        logo = QLabel()
+        logo.setPixmap(make_logo_pixmap(26))
+        logo.setFixedSize(26, 26)
+        lay.addWidget(logo)
+
+        name = QLabel(cfg.APP_NAME)
+        name.setStyleSheet(
+            f"color:{P.txt}; font-size:13px; font-weight:600; letter-spacing:.3px;"
+        )
+        lay.addWidget(name)
+
+        self.sub = QLabel("")
+        self.sub.setStyleSheet(f"color:{P.dim2}; font-size:11px;")
+        lay.addWidget(self.sub)
+
+        lay.addStretch(1)
+
+        # 窗口按钮自己画，跟整体风格统一
+        self.btn_min = self._win_button("–")
+        self.btn_min.clicked.connect(window.showMinimized)
+        lay.addWidget(self.btn_min)
+
+        self.btn_max = self._win_button("□")
+        self.btn_max.clicked.connect(window.toggle_max)
+        lay.addWidget(self.btn_max)
+
+        self.btn_close = self._win_button("✕", close=True)
+        self.btn_close.clicked.connect(window.close)
+        lay.addWidget(self.btn_close)
+
+    def _win_button(self, text: str, close: bool = False) -> QPushButton:
+        b = QPushButton(text)
+        b.setFixedSize(38, 28)
+        b.setCursor(Qt.PointingHandCursor)
+        hover_bg = "#fee2e2" if close else P.panel2
+        hover_fg = P.bad if close else P.txt
+        b.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: none;"
+            f"color:{P.dim}; font-size:13px; border-radius:6px; }}"
+            f"QPushButton:hover {{ background:{hover_bg}; color:{hover_fg}; }}"
+        )
+        return b
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            self.win.begin_drag(event.globalPosition().toPoint())
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        self.win.continue_drag(event.globalPosition().toPoint())
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self.win.end_drag()
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            self.win.toggle_max()
+
+
+class Sidebar(QWidget):
+    """左侧导航栏。"""
+
+    def __init__(self, on_nav, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("sidebar")
+        self.setFixedWidth(176)
         self.setStyleSheet(f"""
-            QPushButton {{
-                background: transparent;
-                border: none;
-                border-bottom: {border};
-                color: {color};
-                padding: 8px 19px;
-                font-size: 13px;
-                font-weight: {weight};
+            QWidget#sidebar {{
+                background: {P.panel};
+                border-right: 1px solid {P.line};
             }}
-            QPushButton:hover {{ color: {P.txt}; }}
         """)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 10, 10, 12)
+        lay.setSpacing(3)
+
+        self.group = QButtonGroup(self)
+        self.group.setExclusive(True)
+        self.buttons: dict[str, NavButton] = {}
+
+        names = ["概览", "题单", "比赛", "弱点", "记录"]
+        for name in names:
+            b = NavButton(name)
+            b.clicked.connect(lambda _=False, n=name: on_nav(n))
+            self.group.addButton(b)
+            lay.addWidget(b)
+            self.buttons[name] = b
+
+        lay.addStretch(1)
+
+        # 底部：同步状态 + 设置
+        self.sync_label = QLabel("还没同步过")
+        self.sync_label.setStyleSheet(
+            f"color:{P.dim2}; font-size:10px; padding:0 6px;"
+        )
+        self.sync_label.setWordWrap(True)
+        lay.addWidget(self.sync_label)
+
+        sep = QFrame()
+        sep.setFixedHeight(1)
+        sep.setStyleSheet(f"background:{P.line}; border:none;")
+        lay.addWidget(sep)
+        lay.addSpacing(3)
+
+        b = NavButton("设置")
+        b.setCheckable(False)
+        b.clicked.connect(lambda: on_nav("设置"))
+        lay.addWidget(b)
+        self.btn_settings = b
+
+    def set_current(self, name: str) -> None:
+        for n, b in self.buttons.items():
+            b.setChecked(n == name)
 
 
 class MainWindow(QMainWindow):
-    """主窗口。"""
+    """主窗口。无边框自绘。"""
 
     def __init__(self, state: AppState) -> None:
         super().__init__()
         self.state = state
         self.setWindowTitle(f"{cfg.APP_NAME} · {cfg.APP_NAME_EN}")
         self.setWindowIcon(QIcon(make_logo_pixmap(64)))
-        self.resize(1320, 880)
-        self.setMinimumSize(1080, 720)
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
+        self.setAttribute(Qt.WA_TranslucentBackground, False)
+        self.resize(1280, 830)
+        self.setMinimumSize(1000, 660)
+        self.setMouseTracking(True)
+
+        self._drag_pos: Optional[QPoint] = None
+        self._resizing = False
+        self._resize_edge = 0
+        self._normal_geo: Optional[QRect] = None
+        self._maximized = False
+
+        # 外层留一圈边距，配合无边框做描边
+        shell = QWidget()
+        shell.setObjectName("shell")
+        self.setCentralWidget(shell)
+        shell.setStyleSheet(f"""
+            QWidget#shell {{
+                background: {P.bg};
+                border: 1px solid {P.line};
+            }}
+        """)
+        root = QVBoxLayout(shell)
+        root.setContentsMargins(1, 1, 1, 1)
+        root.setSpacing(0)
+
+        self.titlebar = TitleBar(self)
+        root.addWidget(self.titlebar)
+
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+
+        self.sidebar = Sidebar(self.switch_to)
+        body.addWidget(self.sidebar)
+
+        content = QWidget()
+        content.setObjectName("content")
+        content.setStyleSheet(f"QWidget#content {{ background: {P.bg}; }}")
+        cv = QVBoxLayout(content)
+        cv.setContentsMargins(20, 16, 22, 18)
+        cv.setSpacing(12)
+
+        # 内容区顶部：标题 + 同步按钮
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        self.page_title = QLabel("概览")
+        self.page_title.setStyleSheet(
+            f"color:{P.txt}; font-size:17px; font-weight:600;"
+        )
+        head.addWidget(self.page_title)
+        head.addStretch(1)
+
+        self.btn_sync = QPushButton("同步数据")
+        self.btn_sync.setObjectName("primary")
+        self.btn_sync.clicked.connect(self.start_sync)
+        head.addWidget(self.btn_sync)
+        cv.addLayout(head)
+
+        self.stack = QStackedWidget()
+        cv.addWidget(self.stack, 1)
+
+        body.addWidget(content, 1)
+        root.addLayout(body, 1)
 
         self.setStyleSheet(STYLESHEET)
 
-        root = QWidget()
-        self.setCentralWidget(root)
-        outer = QVBoxLayout(root)
-        outer.setContentsMargins(22, 18, 22, 20)
-        outer.setSpacing(0)
-
-        outer.addLayout(self._build_topbar())
-        outer.addSpacing(14)
-        outer.addWidget(self._build_tabs())
-        outer.addSpacing(14)
-
-        self.stack = QStackedWidget()
-        outer.addWidget(self.stack, 1)
-
         self._pages: dict[str, QWidget] = {}
+        self._tab_names = ["概览", "题单", "比赛", "弱点", "记录", "设置"]
         self._build_pages()
 
         self._init_tray()
@@ -132,82 +333,113 @@ class MainWindow(QMainWindow):
         self._sync_timer.timeout.connect(self._auto_sync)
         self._sync_timer.start()
 
-    # -- 顶部 ------------------------------------------------------------
+    # -- 窗口拖动与缩放 --------------------------------------------------
 
-    def _build_topbar(self) -> QHBoxLayout:
-        bar = QHBoxLayout()
-        bar.setSpacing(12)
+    def begin_drag(self, global_pos: QPoint) -> None:
+        if self._maximized:
+            return
+        self._drag_pos = global_pos - self.frameGeometry().topLeft()
 
-        logo = QLabel()
-        logo.setPixmap(make_logo_pixmap(32))
-        logo.setFixedSize(32, 32)
-        bar.addWidget(logo)
+    def continue_drag(self, global_pos: QPoint) -> None:
+        if self._drag_pos is not None and not self._maximized:
+            self.move(global_pos - self._drag_pos)
 
-        textbox = QVBoxLayout()
-        textbox.setSpacing(1)
-        t = QLabel(cfg.APP_NAME)
-        t.setStyleSheet(f"color:{P.txt}; font-size:16px; font-weight:600;")
-        s = QLabel("洛谷 · Codeforces")
-        s.setStyleSheet(f"color:{P.dim}; font-size:11px;")
-        textbox.addWidget(t)
-        textbox.addWidget(s)
-        bar.addLayout(textbox)
+    def end_drag(self) -> None:
+        self._drag_pos = None
 
-        bar.addStretch(1)
+    def toggle_max(self) -> None:
+        if self._maximized:
+            if self._normal_geo:
+                self.setGeometry(self._normal_geo)
+            self._maximized = False
+            self.titlebar.btn_max.setText("□")
+        else:
+            self._normal_geo = self.geometry()
+            screen = self.screen().availableGeometry()
+            self.setGeometry(screen)
+            self._maximized = True
+            self.titlebar.btn_max.setText("❐")
 
-        self.sync_label = QLabel("还没同步过")
-        self.sync_label.setStyleSheet(f"color:{P.dim2}; font-size:11px;")
-        bar.addWidget(self.sync_label)
-        bar.addSpacing(4)
+    def _edge_at(self, pos: QPoint) -> int:
+        """判断鼠标在哪个边角上。返回位掩码。"""
+        m = RESIZE_MARGIN
+        w, h = self.width(), self.height()
+        edge = 0
+        if pos.x() <= m:
+            edge |= 1
+        elif pos.x() >= w - m:
+            edge |= 2
+        if pos.y() <= m:
+            edge |= 4
+        elif pos.y() >= h - m:
+            edge |= 8
+        return edge
 
-        self.btn_settings = QPushButton("设置")
-        self.btn_settings.clicked.connect(lambda: self.switch_to("设置"))
-        bar.addWidget(self.btn_settings)
+    @staticmethod
+    def _cursor_for_edge(edge: int) -> Qt.CursorShape:
+        if edge in (5, 10):
+            return Qt.SizeFDiagCursor
+        if edge in (6, 9):
+            return Qt.SizeBDiagCursor
+        if edge & 3:
+            return Qt.SizeHorCursor
+        if edge & 12:
+            return Qt.SizeVerCursor
+        return Qt.ArrowCursor
 
-        self.btn_sync = QPushButton("同步数据")
-        self.btn_sync.setObjectName("primary")
-        self.btn_sync.clicked.connect(self.start_sync)
-        bar.addWidget(self.btn_sync)
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton and not self._maximized:
+            edge = self._edge_at(event.position().toPoint())
+            if edge:
+                self._resizing = True
+                self._resize_edge = edge
+                self._resize_start = event.globalPosition().toPoint()
+                self._resize_geo = self.geometry()
+                return
+        super().mousePressEvent(event)
 
-        return bar
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        pos = event.position().toPoint()
+        if self._resizing:
+            self._do_resize(event.globalPosition().toPoint())
+            return
 
-    def _build_tabs(self) -> QWidget:
-        wrap = QWidget()
-        lay = QHBoxLayout(wrap)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(2)
+        if not self._maximized:
+            edge = self._edge_at(pos)
+            self.setCursor(QCursor(self._cursor_for_edge(edge)))
+        super().mouseMoveEvent(event)
 
-        self._tab_group = QButtonGroup(self)
-        self._tab_group.setExclusive(True)
-        self._tab_names = ["概览", "题单", "比赛", "弱点", "记录", "设置"]
-        self._tabs: dict[str, TabButton] = {}
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self._resizing = False
+        self.setCursor(Qt.ArrowCursor)
+        super().mouseReleaseEvent(event)
 
-        for i, name in enumerate(self._tab_names):
-            btn = TabButton(name)
-            btn.clicked.connect(lambda _=False, n=name: self.switch_to(n))
-            self._tab_group.addButton(btn, i)
-            lay.addWidget(btn)
-            self._tabs[name] = btn
+    def _do_resize(self, global_pos: QPoint) -> None:
+        delta = global_pos - self._resize_start
+        geo = QRect(self._resize_geo)
+        min_w, min_h = self.minimumWidth(), self.minimumHeight()
 
-        lay.addStretch(1)
+        if self._resize_edge & 1:
+            geo.setLeft(min(geo.left() + delta.x(), geo.right() - min_w))
+        elif self._resize_edge & 2:
+            geo.setRight(max(geo.right() + delta.x(), geo.left() + min_w))
+        if self._resize_edge & 4:
+            geo.setTop(min(geo.top() + delta.y(), geo.bottom() - min_h))
+        elif self._resize_edge & 8:
+            geo.setBottom(max(geo.bottom() + delta.y(), geo.top() + min_h))
 
-        line = QFrame()
-        line.setFixedHeight(1)
-        line.setStyleSheet(f"background:{P.line}; border:none;")
+        self.setGeometry(geo)
 
-        holder = QWidget()
-        v = QVBoxLayout(holder)
-        v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(0)
-        v.addWidget(wrap)
-        v.addWidget(line)
-        return holder
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        if not self._resizing:
+            self.setCursor(Qt.ArrowCursor)
+        super().leaveEvent(event)
 
     # -- 页面 ------------------------------------------------------------
 
     def _build_pages(self) -> None:
-        from app.ui.pages.overview import OverviewPage
         from app.ui.pages.contests import ContestsPage
+        from app.ui.pages.overview import OverviewPage
         from app.ui.pages.records import RecordsPage
         from app.ui.pages.settings import SettingsPage
         from app.ui.pages.trainings import TrainingsPage
@@ -229,11 +461,25 @@ class MainWindow(QMainWindow):
         self.switch_to("概览")
         self.refresh_header()
 
+    def switch_to(self, name: str) -> None:
+        page = self._pages.get(name)
+        if page is None:
+            return
+        self.stack.setCurrentWidget(page)
+        self.sidebar.set_current(name)
+        self.page_title.setText(name)
+        if hasattr(page, "refresh"):
+            page.refresh()
+
+    def refresh_header(self) -> None:
+        t = self.state.last_sync_time
+        self.sidebar.sync_label.setText(f"上次同步\n{t}" if t else "还没同步过")
+        self.titlebar.sub.setText("")
+
     # -- 托盘与提醒 ------------------------------------------------------
 
     def _init_tray(self) -> None:
-        """托盘图标。窗口最小化之后，提醒得靠它弹出来。"""
-        from PySide6.QtWidgets import QSystemTrayIcon, QMenu
+        from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
         self.tray = QSystemTrayIcon(QIcon(make_logo_pixmap(64)), self)
         self.tray.setToolTip(f"{cfg.APP_NAME} · {cfg.APP_NAME_EN}")
@@ -264,8 +510,7 @@ class MainWindow(QMainWindow):
         QApplication.quit()
 
     def _init_reminder(self) -> None:
-        """比赛提醒。"""
-        from app.ui.reminder import ContestReminder, reminder_text
+        from app.ui.reminder import ContestReminder
 
         self.reminder = ContestReminder(self.state.store, self)
         self.reminder.due.connect(self._on_contest_due)
@@ -274,24 +519,19 @@ class MainWindow(QMainWindow):
     def _on_contest_due(self, contest, remaining: int, started: bool) -> None:
         from PySide6.QtWidgets import QSystemTrayIcon
 
-        title, body = reminder_text(contest, remaining, started)
+        from app.ui.reminder import reminder_text
 
+        title, body = reminder_text(contest, remaining, started)
         if getattr(self, "tray", None) and self.tray.isVisible():
-            self.tray.showMessage(
-                title, body,
-                QSystemTrayIcon.Information, 12000,
-            )
+            self.tray.showMessage(title, body, QSystemTrayIcon.Information, 12000)
         else:
-            # 没有托盘就退化成窗口内提示
             QMessageBox.information(self, title, body)
 
-        # 让比赛页的倒计时立刻反映最新状态
         page = self._pages.get("比赛")
         if page and hasattr(page, "refresh"):
             page.refresh()
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        """关窗口时缩到托盘，别直接退出——不然提醒就没了。"""
         if getattr(self, "tray", None) and self.tray.isVisible():
             event.ignore()
             self.hide()
@@ -302,21 +542,6 @@ class MainWindow(QMainWindow):
             )
             return
         super().closeEvent(event)
-
-    def switch_to(self, name: str) -> None:
-        page = self._pages.get(name)
-        if page is None:
-            return
-        self.stack.setCurrentWidget(page)
-        if name in self._tabs:
-            self._tabs[name].setChecked(True)
-        # 切页时刷新，保证看到的是最新数据
-        if hasattr(page, "refresh"):
-            page.refresh()
-
-    def refresh_header(self) -> None:
-        t = self.state.last_sync_time
-        self.sync_label.setText(f"上次同步 {t}" if t else "还没同步过")
 
     # -- 同步 ------------------------------------------------------------
 
@@ -343,7 +568,7 @@ class MainWindow(QMainWindow):
         self._worker.start()
 
     def _on_progress(self, text: str, pct: int) -> None:
-        self.btn_sync.setText(f"{text}")
+        self.btn_sync.setText(text)
 
     def _on_sync_done(self, ok: bool, msg: str) -> None:
         self._syncing = False
@@ -363,7 +588,6 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "同步没成功", msg)
 
     def _auto_sync(self) -> None:
-        """半小时自动同步一次，只在有账号时跑。"""
         if getattr(self, "_syncing", False):
             return
         if not (self.state.cf_handle or self.state.has_luogu_auth):
