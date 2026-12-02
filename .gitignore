@@ -22,7 +22,8 @@ venv/
 *.db-wal
 *.db-shm
 data/
-shots/
+# 开发时的临时截图，docs/shots 是要发布的不忽略
+build/shots/
 
 # 编辑器
 .vscode/

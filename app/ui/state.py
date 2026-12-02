@@ -176,17 +176,74 @@ class AppState(QObject):
     # -- 题目链接 ---------------------------------------------------------
 
     @staticmethod
-    def open_problem(oj: str, local_id: str) -> bool:
-        url = f"https://www.luogu.com.cn/problem/{local_id}"
+    def problem_url(oj: str, local_id: str) -> str:
         if oj == "codeforces":
             contest = "".join(c for c in local_id if c.isdigit())
             index = "".join(c for c in local_id if c.isalpha())
-            url = f"https://codeforces.com/problemset/problem/{contest}/{index}"
+            return f"https://codeforces.com/problemset/problem/{contest}/{index}"
+        return f"https://www.luogu.com.cn/problem/{local_id}"
+
+    def open_problem(self, oj: str, local_id: str) -> bool:
+        """打开题目。
+
+        如果开了「分屏做题」，会：
+          1. 用默认浏览器打开链接
+          2. 等浏览器窗口出来
+          3. 把练题台摆左半边、浏览器摆右半边
+
+        关掉分屏就只是普通打开。
+        """
+        url = self.problem_url(oj, local_id)
+        split = self.store.get_setting("split_view", "1") == "1"
+
+        if not split:
+            return self.open_url(url)
+
+        # 分屏模式
         try:
-            webbrowser.open(url)
+            from app.core import splitview
+
+            # 先记下打开前有哪些浏览器进程，好认出新窗口
+            before = splitview._browser_pids()
+
+            if not self.open_url(url):
+                return False
+
+            # 等浏览器窗口出现（最多 8 秒）
+            import time
+
+            hwnd = 0
+            for _ in range(40):
+                time.sleep(0.2)
+                after = splitview._browser_pids()
+                new_pids = after - before
+                if new_pids:
+                    hwnd = splitview.find_browser_window(
+                        prefer_pid=next(iter(new_pids))
+                    )
+                if not hwnd:
+                    hwnd = splitview.find_browser_window()
+                if hwnd:
+                    break
+
+            if not hwnd:
+                return True   # 浏览器开了但没找到窗口，至少链接开了
+
+            # 摆位置
+            app_hwnd = self._main_window_handle()
+            if app_hwnd:
+                splitview.arrange_side_by_side(app_hwnd, hwnd, app_ratio=0.45)
             return True
         except Exception:  # noqa: BLE001
-            return False
+            # 分屏失败不影响打开题目
+            return True
+
+    def _main_window_handle(self) -> int:
+        """主窗口的 Win32 句柄。由主窗口注册进来。"""
+        return getattr(self, "_main_hwnd", 0)
+
+    def set_main_window_handle(self, hwnd: int) -> None:
+        self._main_hwnd = hwnd
 
     @staticmethod
     def open_url(url: str) -> bool:

@@ -361,6 +361,12 @@ class MainWindow(QMainWindow):
         self._init_tray()
         self._init_reminder()
 
+        # 把主窗口句柄告诉 state，分屏时要用
+        try:
+            self.state.set_main_window_handle(int(self.winId()))
+        except Exception:  # noqa: BLE001
+            pass
+
         self._sync_timer = QTimer(self)
         self._reschedule_auto_sync()
         self._sync_timer.timeout.connect(self._auto_sync)
