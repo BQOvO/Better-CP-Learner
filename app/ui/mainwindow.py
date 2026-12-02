@@ -532,13 +532,15 @@ class MainWindow(QMainWindow):
             page.refresh()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        from PySide6.QtWidgets import QSystemTrayIcon
+
         if getattr(self, "tray", None) and self.tray.isVisible():
             event.ignore()
             self.hide()
             self.tray.showMessage(
                 cfg.APP_NAME,
                 "还在后台跑着，有比赛会提醒你。要彻底退出，右键托盘图标选「退出」。",
-                self.tray.Information, 5000,
+                QSystemTrayIcon.Information, 5000,
             )
             return
         super().closeEvent(event)

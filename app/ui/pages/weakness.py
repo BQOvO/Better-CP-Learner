@@ -34,7 +34,27 @@ from app.ui.widgets.common import (
     HLine, OjChip, Panel, SectionTitle, VerdictBadge, make_label,
 )
 from app.ui.widgets.layoututil import clear_layout
+from app.ui.widgets.problemlist import ProblemListView
 from app.ui.widgets.radar import RadarChart
+
+
+class _StubProblem:
+    """题库里没有这道题时，用一个占位对象顶上。
+
+    弱点页的明细列表只关心 oj / local_id / title / difficulty，
+    没必要为了渲染一行去构造完整的 Problem。
+    """
+
+    __slots__ = ("pid", "oj", "local_id", "title", "difficulty")
+
+    def __init__(self, pid: str) -> None:
+        self.pid = pid
+        if "-" in pid:
+            self.oj, self.local_id = pid.split("-", 1)
+        else:
+            self.oj, self.local_id = "luogu", pid
+        self.title = ""
+        self.difficulty = ""
 
 
 class WeaknessPage(QWidget):
@@ -104,6 +124,14 @@ class WeaknessPage(QWidget):
         self.detail_box = QVBoxLayout()
         self.detail_box.setSpacing(0)
         self.detail_panel.body.addLayout(self.detail_box)
+
+        # 题目列表用虚拟化控件，几百道题也只画看得见的十几行
+        self.detail_list = ProblemListView(
+            on_open=self.state.open_problem, parent=self.detail_panel
+        )
+        self.detail_list.setVisible(False)
+        self.detail_panel.body.addWidget(self.detail_list)
+
         self.detail_panel.body.addStretch(1)
         row.addWidget(self.detail_panel, 1)
 
@@ -280,6 +308,7 @@ class WeaknessPage(QWidget):
         probs = store.get_problems(pids)
         latest = store.last_verdict_map(pids)
 
+        # 标题行用真控件（就一行，无所谓），题目列表走虚拟化
         clear_layout(self.detail_box)
 
         head = QLabel(f"{tag}　{len(rows)} 道")
@@ -287,35 +316,13 @@ class WeaknessPage(QWidget):
             f"color:{P.accent}; font-size:12px; padding-bottom:4px;")
         self.detail_box.addWidget(head)
 
-        for pid, ok in sorted(rows, key=lambda x: (x[1], x[0])):
+        ordered = sorted(rows, key=lambda x: (x[1], x[0]))
+        problem_objs = []
+        for pid, _ok in ordered:
             p = probs.get(pid)
-            oj = pid.split("-", 1)[0]
-            lid = pid.split("-", 1)[1] if "-" in pid else pid
+            problem_objs.append(p if p else _StubProblem(pid))
 
-            row = QWidget()
-            row.setCursor(Qt.PointingHandCursor)
-            h = QHBoxLayout(row)
-            h.setContentsMargins(0, 6, 0, 6)
-            h.setSpacing(9)
-
-            verdict, _ = latest.get(pid, ("", 0))
-            h.addWidget(VerdictBadge(verdict))
-            h.addWidget(OjChip(oj))
-
-            name = QLabel(f"{lid}　{p.title if p and p.title else ''}")
-            name.setStyleSheet(f"color:{P.txt}; font-size:11.5px;")
-            h.addWidget(name, 1)
-
-            if p and p.difficulty:
-                d = QLabel(p.difficulty)
-                d.setStyleSheet(f"color:{P.dim2}; font-size:10px;")
-                h.addWidget(d)
-
-            row.mouseReleaseEvent = (  # type: ignore[method-assign]
-                lambda e, o=oj, l=lid: self.state.open_problem(o, l)
-            )
-            self.detail_box.addWidget(row)
-            self.detail_box.addWidget(HLine())
+        self.detail_list.set_problems(problem_objs, verdicts=latest)
 
     def _fill_detail_empty(self, msg: str) -> None:
         clear_layout(self.detail_box)

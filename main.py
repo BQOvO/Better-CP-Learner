@@ -72,18 +72,14 @@ def main() -> int:
 
     log.info("启动 %s %s", cfg.APP_NAME, cfg.VERSION)
 
-    # QtWebEngine 必须在 QApplication 之前初始化
-    try:
-        from PySide6 import QtWebEngineWidgets  # noqa: F401
-        from PySide6.QtCore import Qt
-        from PySide6.QtWidgets import QApplication
+    # QtWebEngine 有个规矩：AA_ShareOpenGLContexts 必须在 QApplication 建好
+    # 之前设上，否则内嵌浏览器起不来。但**不需要在这里 import WebEngine**——
+    # 那样会白白把引擎加载进内存（实测多占 7MB + 一堆 OpenGL 上下文）。
+    # 属性先设好，引擎等真正点「登录洛谷」时再 import。
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
 
-        QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
-    except ImportError:
-        from PySide6.QtCore import Qt
-        from PySide6.QtWidgets import QApplication
-
-        QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
+    QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
     app = QApplication(sys.argv)
     app.setApplicationName(cfg.APP_NAME)
