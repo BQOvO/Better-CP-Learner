@@ -1,0 +1,57 @@
+name: build
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: 读版本号
+        id: version
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path app\__init__.py -Pattern '__version__\s*=\s*"([^"]+)"').Matches.Groups[1].Value
+          Write-Host "版本 $v"
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: 打包
+        run: python scripts/build.py --release --no-deploy --no-deps
+
+      - name: 列产物
+        shell: pwsh
+        run: |
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: 传到 Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/CPPLearner-*-windows-x64.zip
+          generate_release_notes: true
+
+      - name: 存成 artifact（非 tag 触发时）
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: CPPLearner-${{ steps.version.outputs.version }}
+          path: dist/CPPLearner-*-windows-x64.zip

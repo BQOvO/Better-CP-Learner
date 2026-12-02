@@ -1,0 +1,404 @@
+﻿# Copyright (C) 2026 BQ
+#
+# 本文件是「练题台 · Better CP Learner」的一部分。
+#
+# 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
+# 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
+# 任何更新的版本。
+#
+# 本项目基于「有用」的希望分发，但不提供任何担保，甚至不包含适销性
+# 或特定用途适用性的默示担保。详见 GNU Affero 通用公共许可证。
+#
+# 你应该已经随本项目收到了 GNU Affero 通用公共许可证的副本。
+# 如果没有，见 <https://www.gnu.org/licenses/>。
+"""比赛页：倒计时 + 按天分组的比赛列表。"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from typing import Optional
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (
+    QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget,
+)
+
+from app.core.models import Contest
+from app.ui.state import AppState
+from app.ui.theme import P
+from app.ui.widgets.common import HLine, Panel, SectionTitle, make_label
+
+
+def fmt_remaining(seconds: int) -> str:
+    if seconds <= 0:
+        return "已结束"
+    d, rem = divmod(seconds, 86400)
+    h, rem = divmod(rem, 3600)
+    m = rem // 60
+    if d > 0:
+        return f"{d}天{h:02d}:{m:02d}"
+    return f"{h:02d}:{m:02d}"
+
+
+class ContestRow(QFrame):
+    """一场比赛。"""
+
+    def __init__(self, contest: Contest, on_remind, on_open,
+                 parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.contest = contest
+        status = contest.status_at()
+
+        self.setCursor(Qt.PointingHandCursor)
+        border_left = ""
+        if status == "live":
+            border_left = f"border-left: 3px solid {P.ok};"
+        elif status == "upcoming":
+            start_dt = contest.start_dt
+            if (start_dt - datetime.now(tz=start_dt.tzinfo)).total_seconds() < 86400:
+                border_left = f"border-left: 3px solid {P.warn};"
+
+        self.setStyleSheet(f"""
+            QFrame {{
+                background: {P.panel};
+                border: 1px solid {P.line};
+                border-radius: 9px;
+                {border_left}
+            }}
+            QFrame:hover {{ background: {P.panel3}; border-color: #3a4d63; }}
+        """)
+        self.setMinimumHeight(66)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(17, 12, 16, 12)
+        lay.setSpacing(14)
+
+        # 时间
+        timebox = QVBoxLayout()
+        timebox.setSpacing(2)
+        start_txt = QLabel(contest.start_dt.strftime("%H:%M"))
+        start_txt.setStyleSheet(f"color:{P.txt}; font-size:15px; font-weight:600; border:none;")
+        timebox.addWidget(start_txt)
+        dur_h = contest.duration_seconds / 3600
+        dur_txt = QLabel(f"{dur_h:.1f} 小时" if dur_h < 24 else f"{dur_h / 24:.0f} 天")
+        dur_txt.setStyleSheet(f"color:{P.dim2}; font-size:10px; border:none;")
+        timebox.addWidget(dur_txt)
+        tb = QWidget()
+        tb.setLayout(timebox)
+        tb.setFixedWidth(64)
+        tb.setStyleSheet("border:none;")
+        lay.addWidget(tb)
+
+        # 信息
+        info = QVBoxLayout()
+        info.setSpacing(5)
+        title = QLabel(contest.name)
+        title.setStyleSheet(f"color:{P.txt}; font-size:13px; border:none;")
+        title.setWordWrap(False)
+        info.addWidget(title)
+
+        pills = QHBoxLayout()
+        pills.setSpacing(7)
+
+        oj = QLabel("洛谷" if contest.oj == "luogu" else "CF")
+        oj.setStyleSheet(
+            f"background:{P.luogu if contest.oj == 'luogu' else P.cf};"
+            f"color:#fff; font-size:9px; padding:1.5px 7px; border-radius:3px;"
+        )
+        pills.addWidget(oj)
+
+        if contest.kind:
+            k = QLabel(contest.kind)
+            k.setStyleSheet(
+                f"background:{P.panel2}; color:{P.dim}; font-size:9.5px;"
+                f"padding:1.5px 7px; border-radius:3px;"
+            )
+            pills.addWidget(k)
+
+        if contest.rated:
+            r = QLabel("Rated")
+            r.setStyleSheet(
+                f"background:rgba(255,180,84,.13); color:{P.warn}; font-size:9.5px;"
+                f"padding:1.5px 7px; border-radius:3px;"
+            )
+            pills.addWidget(r)
+
+        if status == "live":
+            lv = QLabel("进行中")
+            lv.setStyleSheet(
+                f"background:rgba(61,220,151,.16); color:{P.ok}; font-size:9.5px;"
+                f"padding:1.5px 7px; border-radius:3px;"
+            )
+            pills.addWidget(lv)
+
+        pills.addStretch(1)
+        info.addLayout(pills)
+        lay.addLayout(info, 1)
+
+        # 剩余时间 + 铃铛
+        rem = QVBoxLayout()
+        rem.setSpacing(4)
+        now = int(datetime.now().timestamp())
+        if status == "upcoming":
+            secs = contest.start_time - now
+            rem_lab = QLabel(fmt_remaining(secs) + "后")
+            col = P.warn if secs < 86400 else P.dim
+            rem_lab.setStyleSheet(f"color:{col}; font-size:11px; border:none;")
+        elif status == "live":
+            secs = contest.end_time - now
+            rem_lab = QLabel(f"剩 {fmt_remaining(secs)}")
+            rem_lab.setStyleSheet(f"color:{P.ok}; font-size:11px; border:none;")
+        else:
+            rem_lab = QLabel("已结束")
+            rem_lab.setStyleSheet(f"color:{P.dim2}; font-size:11px; border:none;")
+        rem_lab.setAlignment(Qt.AlignRight)
+        rem.addWidget(rem_lab)
+
+        btn_box = QHBoxLayout()
+        btn_box.setSpacing(6)
+        btn_box.addStretch(1)
+
+        remind = QPushButton("铃")
+        remind.setFixedSize(27, 27)
+        remind.setCursor(Qt.PointingHandCursor)
+        reminders = on_remind(contest, check_only=True)
+        if reminders:
+            remind.setStyleSheet(
+                f"background:rgba(79,195,247,.13); border:1px solid {P.accent};"
+                f"color:{P.accent}; border-radius:6px; font-size:12px;"
+            )
+        else:
+            remind.setStyleSheet(
+                f"background:{P.panel2}; border:1px solid {P.line};"
+                f"color:{P.dim2}; border-radius:6px; font-size:12px;"
+            )
+        remind.setToolTip("提醒我")
+        remind.clicked.connect(lambda: on_remind(contest))
+        btn_box.addWidget(remind)
+
+        rem.addLayout(btn_box)
+        rb = QWidget()
+        rb.setLayout(rem)
+        rb.setFixedWidth(112)
+        rb.setStyleSheet("border:none;")
+        lay.addWidget(rb)
+
+        self.mouseReleaseEvent = (  # type: ignore[method-assign]
+            lambda e: on_open(contest) if e.button() == Qt.LeftButton else None
+        )
+
+
+class ContestsPage(QWidget):
+    def __init__(self, state: AppState, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.state = state
+
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(scroll)
+
+        body = QWidget()
+        scroll.setWidget(body)
+        self.lay = QVBoxLayout(body)
+        self.lay.setContentsMargins(0, 0, 8, 0)
+        self.lay.setSpacing(12)
+
+        # 倒计时区
+        self.hero = Panel(padding=20)
+        self.hero.setMinimumHeight(120)
+        self.lay.addWidget(self.hero)
+
+        self.list_box = QVBoxLayout()
+        self.list_box.setSpacing(8)
+        self.lay.addLayout(self.list_box)
+        self.lay.addStretch(1)
+
+        # 每秒刷新倒计时
+        self._tick = QTimer(self)
+        self._tick.setInterval(1000)
+        self._tick.timeout.connect(self._update_countdown)
+        self._tick.start()
+
+        self._next: Optional[Contest] = None
+        self._cd_label: Optional[QLabel] = None
+
+    # -- 刷新 ------------------------------------------------------------
+
+    def refresh(self) -> None:
+        contests = self.state.contests_upcoming(40)
+        now = int(datetime.now().timestamp())
+
+        # 找下一场
+        upcoming = [c for c in contests if c.start_time > now]
+        live = [c for c in contests if c.status_at() == "live"]
+        self._next = live[0] if live else (upcoming[0] if upcoming else None)
+
+        self._build_hero()
+        self._build_list(contests)
+
+    def _build_hero(self) -> None:
+        while self.hero.body.count():
+            it = self.hero.body.takeAt(0)
+            w = it.widget()
+            if w:
+                w.deleteLater()
+            elif it.layout():
+                self._clear(it.layout())
+
+        if not self._next:
+            self.hero.body.addWidget(make_label(
+                "最近没有比赛。同步一次就有了。", P.dim2, 12))
+            return
+
+        c = self._next
+        status = c.status_at()
+
+        lay = QHBoxLayout()
+        lay.setSpacing(20)
+
+        left = QVBoxLayout()
+        left.setSpacing(7)
+
+        kicker = QLabel("进行中 · " + ("洛谷" if c.oj == "luogu" else "Codeforces"))
+        kicker.setStyleSheet(
+            f"color:{P.ok if status == 'live' else P.accent};"
+            f"font-size:11px; letter-spacing:1.2px;"
+        )
+        left.addWidget(kicker)
+
+        name = QLabel(c.name)
+        name.setWordWrap(True)
+        name.setStyleSheet(f"color:{P.txt}; font-size:18px; font-weight:600;")
+        left.addWidget(name)
+
+        start = c.start_dt
+        dur_h = c.duration_seconds / 3600
+        meta = QLabel(
+            f"{start:%m-%d %H:%M} 开始　·　时长 {dur_h:.1f} 小时"
+            + (f"　·　{c.problem_count} 题" if c.problem_count else "")
+        )
+        meta.setStyleSheet(f"color:{P.dim}; font-size:12px;")
+        left.addWidget(meta)
+        lay.addLayout(left, 1)
+
+        right = QVBoxLayout()
+        right.setSpacing(6)
+        self._cd_label = QLabel("")
+        self._cd_label.setAlignment(Qt.AlignRight)
+        self._cd_label.setStyleSheet(
+            f"color:{P.accent}; font-size:30px; font-weight:600;"
+        )
+        right.addWidget(self._cd_label)
+
+        lab = QLabel("距离开始" if status == "upcoming" else "剩余时间")
+        lab.setAlignment(Qt.AlignRight)
+        lab.setStyleSheet(f"color:{P.dim2}; font-size:10px; letter-spacing:.8px;")
+        right.addWidget(lab)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(7)
+        btns.addStretch(1)
+        go = QPushButton("去看看")
+        go.clicked.connect(lambda: self.state.open_url(c.url))
+        btns.addWidget(go)
+        remind = QPushButton("提醒我")
+        remind.setObjectName("primary")
+        remind.clicked.connect(lambda: self._toggle_reminder(c))
+        btns.addWidget(remind)
+        right.addLayout(btns)
+
+        lay.addLayout(right)
+        self.hero.body.addLayout(lay)
+        self._update_countdown()
+
+    def _update_countdown(self) -> None:
+        if not self._next or not self._cd_label:
+            return
+        now = int(datetime.now().timestamp())
+        c = self._next
+        if c.start_time > now:
+            self._cd_label.setText(fmt_remaining(c.start_time - now))
+        else:
+            self._cd_label.setText(fmt_remaining(c.end_time - now))
+
+    def _build_list(self, contests: list[Contest]) -> None:
+        while self.list_box.count():
+            it = self.list_box.takeAt(0)
+            w = it.widget()
+            if w:
+                w.deleteLater()
+            elif it.layout():
+                self._clear(it.layout())
+
+        if not contests:
+            self.list_box.addWidget(make_label(
+                "还没有比赛数据。点右上角「同步数据」。", P.dim2, 12))
+            return
+
+        # 按天分组
+        groups: dict[str, list[Contest]] = {}
+        for c in contests:
+            key = c.start_dt.strftime("%m-%d")
+            groups.setdefault(key, []).append(c)
+
+        today = datetime.now().strftime("%m-%d")
+        tomorrow = (datetime.now() + timedelta(days=1)).strftime("%m-%d")
+
+        for day in sorted(groups.keys()):
+            cs = groups[day]
+            label_text = day
+            weekday = cs[0].start_dt.strftime("%a")
+            weekday_cn = {"Mon": "周一", "Tue": "周二", "Wed": "周三",
+                          "Thu": "周四", "Fri": "周五", "Sat": "周六",
+                          "Sun": "周日"}.get(weekday, weekday)
+            if day == today:
+                label_text = f"今天 · {day} {weekday_cn}"
+            elif day == tomorrow:
+                label_text = f"明天 · {day} {weekday_cn}"
+            else:
+                label_text = f"{day} {weekday_cn}"
+
+            head = QHBoxLayout()
+            hl = QLabel(label_text)
+            color = P.accent if day == today else P.dim2
+            hl.setStyleSheet(f"color:{color}; font-size:11px;")
+            head.addWidget(hl)
+            head.addStretch(1)
+            self.list_box.addLayout(head)
+
+            for c in cs:
+                row = ContestRow(c, self._toggle_reminder,
+                                 lambda x: self.state.open_url(x.url))
+                self.list_box.addWidget(row)
+
+    @staticmethod
+    def _clear(layout) -> None:
+        while layout.count():
+            it = layout.takeAt(0)
+            w = it.widget()
+            if w:
+                w.deleteLater()
+            elif it.layout():
+                ContestsPage._clear(it.layout())
+
+    # -- 提醒 ------------------------------------------------------------
+
+    def _toggle_reminder(self, contest: Contest, check_only: bool = False):
+        store = self.state.store
+        existing = store.list_reminders()
+        key = (contest.oj, contest.contest_id)
+        has = key in existing
+
+        if check_only:
+            return has
+
+        if has:
+            store.remove_reminder(contest.oj, contest.contest_id)
+        else:
+            store.set_reminder(contest.oj, contest.contest_id, 30)
+        self.refresh()
+        return not has
