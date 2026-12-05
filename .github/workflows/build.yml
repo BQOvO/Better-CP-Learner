@@ -34,6 +34,16 @@ jobs:
           Write-Host "版本 $v"
           "version=$v" >> $env:GITHUB_OUTPUT
 
+      # PowerShell 默认输出编码在 runner 上是 cp1252，中文字符打印会崩。
+      # 设成 UTF-8 避免脚本里 print 中文时抛 UnicodeEncodeError
+      # （v0.6.0 起 CI 一直红在这个坑上）。
+      - name: 设控制台编码
+        shell: pwsh
+        run: |
+          $env:PYTHONIOENCODING = "utf-8"
+          "PYTHONIOENCODING=utf-8" >> $env:GITHUB_ENV
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
       - name: 打包
         run: python scripts/build.py --release --no-deploy --no-deps
 
@@ -46,12 +56,12 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/CPPLearner-*-windows-x64.zip
+          files: dist/BCL-*-windows-x64-setup.exe
           generate_release_notes: true
 
       - name: 存成 artifact（非 tag 触发时）
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: actions/upload-artifact@v4
         with:
-          name: CPPLearner-${{ steps.version.outputs.version }}
-          path: dist/CPPLearner-*-windows-x64.zip
+          name: BCL-${{ steps.version.outputs.version }}
+          path: dist/BCL-*-windows-x64-setup.exe

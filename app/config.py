@@ -123,15 +123,22 @@ def browser_data_dir() -> Path:
 
 
 def resource_path(relative: str) -> Path:
-    """取打包进来的资源（图标、油猴脚本等）。
+    """取打包进来的资源（图标等）。
 
-    打包后从 _MEIPASS 找（spec 里 datas 的落点就是那里）。源码模式下
-    两个地方都试：先看 app/ 里（原来的约定），再看仓库根
-    （userscript/ 这种放在根上的)。
+    打包后 spec 里 datas 的落点是 `app/resources`，也就是
+    `_MEIPASS/app/resources/`。所以拼路径时**要带上 app 这一层**，
+    而不是直接用 `_MEIPASS / relative`。
+
+    这个差一层的问题很阴：源码模式两个位置都试，照样能找到；
+    打包后找不到就静默退回兜底分支（画个「练」字），
+    表现成「图标没换」，很难想到是路径。
     """
     if is_frozen():
         base = Path(getattr(sys, "_MEIPASS", app_root()))
-        return base / relative
+        for cand in (base / "app" / relative, base / relative):
+            if cand.exists():
+                return cand
+        return base / "app" / relative
 
     app_dir = Path(__file__).resolve().parent
     cand = app_dir / relative

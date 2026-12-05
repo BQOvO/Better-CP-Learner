@@ -15,7 +15,8 @@
 
 为什么需要
 ----------
-「Better CPP Learner」默认只有一条数据来路：从 OJ 同步。但现实里进度不止那里：
+「Better CPP Learner」默认只有一条数据来路：从 OJ 同步。但现实里进度
+不止那里：
 
   - 你在学校 OJ 上刷的
   - 线下模拟赛做的
@@ -24,39 +25,79 @@
 
 所以需要两个方向的能力：把本地进度打成包给出去，把别人的包接进来。
 
-包长什么样
-----------
-一个纯 JSON 文件（`.cplpack.json`），人能读、能改、能进 Git。
-压缩成 zip 没必要——几千道题的 JSON 也就几十 KB，而且坏了没法手工修。
+文件长什么样
+------------
+一个纯 JSON 文件，后缀 `.cplpack.json`。人能读、能改、能进 Git。
+没压缩成 zip——几千道题的 JSON 也就几十 KB，而且坏了能手工修。
+
+**最小可用**（只有题目清单，别的都能省）：
+
+    {
+      "format": "cpl-pack",
+      "version": 1,
+      "problems": [
+        {"oj": "luogu", "local_id": "P1000"},
+        {"oj": "codeforces", "local_id": "1921C"}
+      ]
+    }
+
+**完整**：
 
     {
       "format": "cpl-pack",
       "version": 1,
       "name": "深基第三章",
       "author": "BQ",
-      "created_at": "2026-12-04",
+      "created_at": "2026-12-05",
       "problems": [
         {"pid": "luogu-P1000", "oj": "luogu", "local_id": "P1000",
-         "title": "超级玛丽游戏", "difficulty": "入门", "tags": ["字符串"]}
+         "title": "超级玛丽游戏", "difficulty": "入门",
+         "tags": ["字符串"], "note": "一次过"}
       ],
       "progress": [
-        {"pid": "luogu-P1000", "status": "ac", "day": "2026-12-01",
-         "note": "一次过"}
-      ],
-      "reviews": [
-        {"pid": "luogu-P1000", "stage": 2, "due_on": "2026-12-20"}
+        {"pid": "luogu-P1000", "status": "ac",
+         "day": "2026-12-01", "note": "一次过"}
       ]
     }
 
+字段
+----
+顶层：
+
+    format      必填，必须是 "cpl-pack"
+    version     必填，目前只有 1
+    name        包名，缺省「未命名题包」
+    author      作者，可空
+    created_at  创建日期 YYYY-MM-DD
+    problems    必填，题目数组
+    progress    可选，进度数组
+
+problems[] 每一项：
+
+    oj          必填，"luogu" 或 "codeforces"
+    local_id    必填，洛谷题号（P1000）或 CF 题号（1921C）
+    pid         可选，不给就由 oj 和 local_id 拼（luogu-P1000）
+    title       可选，题名
+    difficulty  可选，难度（洛谷是「入门」「普及-」，CF 是分数）
+    tags        可选，标签字符串数组
+    note        可选，这道题的思路
+
+progress[] 每一项：
+
+    pid         必填（也可以用 oj + local_id 代替）
+    status      必填，ac / upsolved / attempted / todo
+                ac=过了　upsolved=事后补的　attempted=试过没过　todo=打算做
+    day         可选，YYYY-MM-DD，不给就算今天
+    note        可选
+
 合并策略
 --------
-导入时**不覆盖已有进度**，只补缺的。理由：包是别人的，你本地的是你
-自己的。真覆盖了，你辛辛苦苦攒的记录就没了。
+导入时**不覆盖已有数据**，只补缺的。包是别人的，本地的是你自己的，
+真覆盖了辛苦攒的记录就没了。
 
-具体：
-  - 题目：有就跳过，没有就加（题名、标签可以补）
-  - 进度：同一题同一天同一状态算重复，跳过；新的才加
-  - 复习：本地已有这题的复习条目就不动它（你已经在按自己的节奏复习了）
+  - 题目：本地有就跳过，没有才加
+  - 进度：同一题、同一天、同一状态算重复，跳过
+  - 题目信息（题名、难度、标签）：缺的补上，已有的不动
 """
 
 from __future__ import annotations
@@ -72,6 +113,9 @@ FORMAT = "cpl-pack"
 FORMAT_VERSION = 1
 EXT = ".cplpack.json"
 
+# progress 里 status 允许的四种值
+VALID_STATUS = ("ac", "upsolved", "attempted", "todo")
+
 
 class PackError(Exception):
     """包里有什么不对。消息要能直接给人看。"""
@@ -81,21 +125,35 @@ def _pid(oj: str, local_id: str) -> str:
     return f"{oj}-{local_id}"
 
 
+def _resolve_pid(item: dict[str, Any]) -> str:
+    """从一条记录里认出 pid。
+
+    优先用 `pid`，没有就用 `oj` + `local_id` 拼。
+    手写题包时少写一个字段就少出错一次，两种都认。
+    """
+    pid = str(item.get("pid") or "").strip()
+    if pid:
+        return pid
+    oj = str(item.get("oj") or "").strip()
+    lid = str(item.get("local_id") or "").strip()
+    if oj and lid:
+        return _pid(oj, lid)
+    return ""
+
+
 # ---------------------------------------------------------------------------
 # 导出
 # ---------------------------------------------------------------------------
 
 def build_pack(store, name: str = "", author: str = "",
                pids: Optional[list[str]] = None,
-               include_progress: bool = True,
-               include_reviews: bool = True) -> dict[str, Any]:
+               include_progress: bool = True) -> dict[str, Any]:
     """把本地数据打成一个包。
 
     pids 为 None 表示导出全部。给了就只导这些题（比如只导一个题单）。
     """
     if pids is None:
         pids = sorted({s.pid for s in store.get_submissions()})
-        pids += [r["pid"] for r in store.list_reviews()]
         pids += [m["pid"] for m in store.list_manual_logs()]
         pids = sorted(set(pids))
 
@@ -150,13 +208,6 @@ def build_pack(store, name: str = "", author: str = "",
             })
         pack["progress"] = prog
 
-    if include_reviews:
-        want = set(pids)
-        pack["reviews"] = [
-            {"pid": r["pid"], "stage": r["stage"], "due_on": r["due_on"]}
-            for r in store.list_reviews() if r["pid"] in want
-        ]
-
     return pack
 
 
@@ -194,7 +245,7 @@ def read_pack(path: Path) -> dict[str, Any]:
         raise PackError("包的最外层应该是一个对象")
     if data.get("format") != FORMAT:
         raise PackError(
-            f"这不像是一个Better CPP Learner的题包（format={data.get('format')!r}）"
+            f"这不像是一个 Better CPP Learner 的题包（format={data.get('format')!r}）"
         )
     ver = data.get("version")
     if not isinstance(ver, int) or ver > FORMAT_VERSION:
@@ -214,8 +265,6 @@ class ImportSummary:
         self.problems_skipped = 0
         self.progress_added = 0
         self.progress_skipped = 0
-        self.reviews_added = 0
-        self.reviews_skipped = 0
         self.errors: list[str] = []
 
     @property
@@ -230,17 +279,13 @@ class ImportSummary:
         if self.progress_added or self.progress_skipped:
             bits.append(f"进度 新增 {self.progress_added} / 跳过 "
                         f"{self.progress_skipped}")
-        if self.reviews_added or self.reviews_skipped:
-            bits.append(f"复习 新增 {self.reviews_added} / 已有 "
-                        f"{self.reviews_skipped}")
         if not bits:
             return "什么都没导进来"
         return "；".join(bits)
 
 
 def import_pack(store, pack: dict[str, Any],
-                do_progress: bool = True,
-                do_reviews: bool = True) -> ImportSummary:
+                do_progress: bool = True) -> ImportSummary:
     """把包合并进库里。不覆盖已有数据。"""
     s = ImportSummary()
 
@@ -278,10 +323,21 @@ def import_pack(store, pack: dict[str, Any],
     if do_progress:
         for item in pack.get("progress") or []:
             try:
-                pid = str(item.get("pid") or "")
+                # pid 可以不给，用 oj + local_id 拼也行。
+                # 手写题包的时候少写一个字段就少出错一次。
+                pid = _resolve_pid(item)
                 if not pid:
+                    s.errors.append(
+                        "有一条进度既没有 pid 也没有 oj/local_id")
                     continue
+
                 status = str(item.get("status") or "ac").lower()
+                if status not in VALID_STATUS:
+                    s.errors.append(
+                        f"{pid} 的状态 {status!r} 不认识，"
+                        f"只能是 {'/'.join(VALID_STATUS)}")
+                    continue
+
                 day = str(item.get("day") or "")
                 note = str(item.get("note") or "")
                 oj = pid.split("-", 1)[0]
@@ -296,23 +352,5 @@ def import_pack(store, pack: dict[str, Any],
                     s.progress_skipped += 1
             except Exception as e:  # noqa: BLE001
                 s.errors.append(f"进度导入失败：{e}")
-
-    # 3. 复习
-    if do_reviews:
-        for item in pack.get("reviews") or []:
-            try:
-                pid = str(item.get("pid") or "")
-                if not pid:
-                    continue
-                if store.get_review(pid) is not None:
-                    s.reviews_skipped += 1
-                    continue
-                store.add_review(
-                    pid, due_on=str(item.get("due_on") or ""),
-                    stage=int(item.get("stage") or 0),
-                )
-                s.reviews_added += 1
-            except Exception as e:  # noqa: BLE001
-                s.errors.append(f"复习导入失败：{e}")
 
     return s

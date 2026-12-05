@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import os
 import shutil
 import subprocess
@@ -31,6 +32,20 @@ import time
 import zipfile
 from pathlib import Path
 from typing import Optional
+
+# GitHub Actions 的 Windows runner 控制台编码是 cp1252（西欧），
+# 不是 UTF-8。脚本里只要 print 一句中文就抛：
+#   UnicodeEncodeError: 'charmap' codec can't encode characters
+# 本地看不出这个问题（中文 Windows 是 GBK，能输出汉字），
+# 但 CI 上从 v0.6.0 起每次都红在这一步。
+#
+# 在入口处把 stdout/stderr 换成 UTF-8 最省事，不用逐个改 print。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        # 老版本 Python 或者被重定向成管道时没有 reconfigure
+        pass
 
 ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist"
