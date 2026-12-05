@@ -20,6 +20,15 @@ from pathlib import Path
 ROOT = Path(SPECPATH).resolve().parent  # noqa: F821
 sys.path.insert(0, str(ROOT))
 
+# CI 上的 Windows runner 控制台是 cp1252，print 中文会抛
+# UnicodeEncodeError。这个 spec 是被 PyInstaller 直接 exec 的，
+# 不经过 build.py 的入口，所以这里也得自己设一遍。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 # 版本号从 app/__init__.py 里读，避免两处维护
 _version = "0.0.0"
 try:

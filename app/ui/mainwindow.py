@@ -59,26 +59,44 @@ RESIZE_MARGIN = 6
 def make_logo_pixmap(size: int = 32, rounded: bool = True) -> QPixmap:
     """应用图标：饭盆大肥鱼。
 
-    素材是 C:\\Users\\ASUS\\Pictures\\饭盆大肥鱼.jpg，已经预处理成
-    透明背景的圆形 PNG（app/resources/logo-*.png）。找不到图就退回
-    到原来那个渐变方块 +「练」字，免得图标变成一块空白。
+    三路兜底，优先级从高到低：
+      1. 打包进 exe 的 logo-*.png（spec 里 datas 的落点）
+      2. exe 自带的 Windows 图标资源（app.ico 通过 spec 的 icon= 内嵌）
+      3. 最后才画那个渐变方块 +「练」字
+
+    为什么要有第 2 路：改资源路径这种事很容易出错（1.0.1 之前就因为
+    路径少了一层 app/，打包后永远找不到图，全退回画「练」字，
+    表现成「图标没换」）。exe 自己的图标是编译期就嵌进去的，
+    不依赖任何运行时路径，最稳。
     """
     from app import config as cfg
 
-    # 挑一个不小于目标的尺寸，缩放时不会糊
+    # 1. 打包进来的 PNG
     for cand in (16, 24, 26, 32, 64, 128, 256):
-        if cand >= size:
-            path = cfg.resource_path(f"resources/logo-{cand}.png")
-            if path.is_file():
-                pm = QPixmap(str(path))
-                if not pm.isNull():
-                    if pm.width() != size:
-                        pm = pm.scaled(size, size, Qt.KeepAspectRatio,
-                                       Qt.SmoothTransformation)
-                    return pm
-            break
+        if cand < size:
+            continue
+        path = cfg.resource_path(f"resources/logo-{cand}.png")
+        if path.is_file():
+            pm = QPixmap(str(path))
+            if not pm.isNull():
+                if pm.width() != size:
+                    pm = pm.scaled(size, size, Qt.KeepAspectRatio,
+                                   Qt.SmoothTransformation)
+                return pm
 
-    # 兜底：原来的渐变方块
+    # 2. exe 里嵌的图标（只有打包后有效）
+    if cfg.is_frozen():
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance()
+        if app is not None:
+            icon = app.windowIcon()
+            if not icon.isNull():
+                pm = icon.pixmap(size, size)
+                if not pm.isNull():
+                    return pm
+
+    # 3. 兜底：渐变方块 +「练」字
     pm = QPixmap(int(size * 2), int(size * 2))
     pm.setDevicePixelRatio(2.0)
     pm.fill(Qt.transparent)
