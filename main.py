@@ -1,6 +1,6 @@
 # Copyright (C) 2026 BQ
 #
-# 本文件是「练题台 · Better CP Learner」的一部分。
+# 本文件是「Better CPP Learner」的一部分。
 #
 # 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
 # 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
@@ -11,7 +11,7 @@
 #
 # 你应该已经随本项目收到了 GNU Affero 通用公共许可证的副本。
 # 如果没有，见 <https://www.gnu.org/licenses/>。
-"""练题台入口。"""
+"""Better CPP Learner入口。"""
 
 from __future__ import annotations
 
@@ -118,6 +118,12 @@ def main() -> int:
     app.setApplicationDisplayName(cfg.APP_NAME)
     app.setOrganizationName(cfg.APP_NAME_EN)
     app.setApplicationVersion(cfg.VERSION)
+
+    # 装 palette。少了这一步，下拉框那类控件在部分主题下会变成纯黑。
+    # apply_theme 里也会装一次（换主题时），这里保证启动就是对的。
+    from app.ui import theme as theme_mod
+
+    theme_mod.apply_palette(app)
 
     from app.storage.store import Store
     from app.ui.mainwindow import MainWindow

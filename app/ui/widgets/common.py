@@ -1,6 +1,6 @@
 # Copyright (C) 2026 BQ
 #
-# 本文件是「练题台 · Better CP Learner」的一部分。
+# 本文件是「Better CPP Learner」的一部分。
 #
 # 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
 # 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
@@ -179,12 +179,41 @@ class ClickableRow(QFrame):
 
 
 class HLine(QFrame):
-    """一条细分隔线。"""
+    """一条细分隔线。
 
-    def __init__(self, color: str = P.line2, parent: Optional[QWidget] = None) -> None:
+    两个坑：
+
+    1. 默认参数不能写成 `color: str = P.line2`——那会在**函数定义时**就
+       把颜色定死成当时那个主题的值，切到深色后还是浅色那条线的颜色。
+       所以默认给 None，运行时再取。
+
+    2. 别写 `background:`。QFrame 设了样式表背景后，Qt 会给它填一块不透明
+       矩形；深色主题下全局 QWidget 背景是近黑，结果这条 1px 线看起来像
+       一道黑杠。画边框（border-top）没有这个问题——边框只描边，不填底。
+    """
+
+    def __init__(self, color: Optional[str] = None,
+                 parent: Optional[QWidget] = None,
+                 margin: int = 0) -> None:
         super().__init__(parent)
         self.setFixedHeight(1)
-        self.setStyleSheet(f"background:{color}; border:none;")
+        self._color = color
+        self._margin = margin
+        self._apply()
+
+    def _apply(self) -> None:
+        c = self._color or P.line2
+        # margin 让线不顶到卡片边缘。卡片有 12px 圆角，线画满的话
+        # 会从圆弧里伸出去，看着像卡片漏了。
+        m = self._margin
+        self.setStyleSheet(
+            f"QFrame {{ background: transparent; border: none;"
+            f" border-top: 1px solid {c};"
+            f" margin-left: {m}px; margin-right: {m}px; }}")
+
+    def restyle(self) -> None:
+        """换主题后重新上色。"""
+        self._apply()
 
 
 class SectionTitle(QWidget):

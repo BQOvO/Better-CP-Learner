@@ -1,6 +1,6 @@
 # Copyright (C) 2026 BQ
 #
-# 本文件是「练题台 · Better CP Learner」的一部分。
+# 本文件是「Better CPP Learner」的一部分。
 #
 # 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
 # 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
@@ -147,6 +147,8 @@ class LuoguSource:
         self.last_uid = ""
         # 调用方有没有给过凭据（跟「jar 里现在有没有」是两回事）
         self._given = False
+        # 最近一次请求为什么失败，给调用方分辨「没权限」和「被风控」
+        self.last_error = ""
         self.session: requests.Session = make_session({
             "Referer": f"{BASE}/",
         })
@@ -421,23 +423,37 @@ class LuoguSource:
     # -- 题目 -------------------------------------------------------------
 
     def fetch_problem(self, local_id: str) -> Optional[Problem]:
-        """单题详情。未登录也能拿到题名、难度、标签。"""
+        """单题详情。未登录也能拿到题名、难度、标签。
+
+        拿不到时记一笔在 self.last_error 上（"401" / "风控" / "空壳"），
+        调用方据此区分「这题本来就没权限」和「被风控拦了」——
+        前者跳过就行，后者要停手。
+        """
+        self.last_error = ""
         try:
             html = self.get_html(f"/problem/{local_id}")
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
+            self.last_error = f"网络异常：{e}"
             return None
 
         data = extract_lentille(html)
         if not data:
+            # 短页面 + 没 lentille：要么 401（没有权限），要么还在反爬
+            if len(html) < _CHALLENGE_MAX_LEN:
+                self.last_error = "401"
+            else:
+                self.last_error = "空壳"
             return None
 
         payload = data.get("data") or {}
         node = payload.get("problem")
         if not node:
+            self.last_error = "无题目节点"
             return None
 
         p = _problem_from_node(node)
         if p is None:
+            self.last_error = "题目节点解析失败"
             return None
 
         # 有些题的 name 是空的，退回 translations
@@ -459,7 +475,178 @@ class LuoguSource:
                 out.append(p)
         return out
 
+    def fetch_problems_parallel(self, local_ids: list[str],
+                                workers: int = 4,
+                                interval: float = 0.12,
+                                progress=None) -> list[Problem]:
+        """并发抓题，但**限速**。
+
+        为什么要并发：逐题串行一次 0.7 秒，300 道就是三分半，第一次
+        同步基本等于卡死。4 路并发能压到一分钟内。
+
+        为什么要限速：洛谷有风控，一股脑打过去会被拦（之前反爬挑战
+        就是这么来的）。所以每个请求之间留 interval 秒，而且只用
+        4 个线程——不追求极致速度，追求「不被封」。
+
+        每个线程有自己的 session：requests.Session 不是线程安全的，
+        共用会串 cookie。
+        """
+        import threading
+        import time as _time
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        if not local_ids:
+            return []
+
+        total = len(local_ids)
+        done = 0
+        lock = threading.Lock()
+        out: list[Problem] = []
+        stop = threading.Event()
+        # thread-local 必须建在**外面**：建在 work 里面的话每次调用都是
+        # 新的，等于每个请求都要重新过一次反爬（实测 2.3 秒一次，
+        # 30 道题反而比串行还慢一倍）。
+        local = threading.local()
+
+        # 连续「可疑失败」计数。401（这题没权限）不涨这个数——
+        # 一屏里有几道受限题很正常，把它当风控会误判停手。
+        suspicious = 0
+
+        def work(lid: str) -> tuple[str, Optional[Problem], str]:
+            if stop.is_set():
+                return lid, None, "skipped"
+            # 每个线程一个独立 session，避免 cookie 串台
+            if not hasattr(local, "src"):
+                local.src = LuoguSource()
+                try:
+                    local.src.get_html("/")     # 各自过一遍反爬，只一次
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                _time.sleep(interval)
+                p = local.src.fetch_problem(lid)
+                return lid, p, ("" if p is not None else local.src.last_error)
+            except Exception as e:  # noqa: BLE001
+                return lid, None, f"异常 {e}"
+
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            futures = {pool.submit(work, lid): lid for lid in local_ids}
+            for fut in as_completed(futures):
+                _lid, p, err = fut.result()
+                with lock:
+                    done += 1
+                    if p:
+                        out.append(p)
+                        suspicious = 0
+                    elif err == "401":
+                        pass    # 这题没权限，跳过，不算风控
+                    else:
+                        suspicious += 1
+                    if progress and (done % 5 == 0 or done == total):
+                        progress(done, total)
+                    if suspicious >= 12 and not out:
+                        stop.set()
+
+        return out
+
+    # -- 打卡 -------------------------------------------------------------
+
+    def fetch_checkin_days(self, uid: str = "") -> dict[str, int]:
+        """洛谷自己的打卡记录：{日期: 通过题数}。
+
+        用户主页的 `dailyCounts` 就是它：`{日期: [提交数, 通过数]}`。
+        这是洛谷认的「哪天刷了题」，用它比本地按提交时间戳推更准——
+        洛谷那边可能还有纸面练习、别的 OJ 的记录也在里面。
+        """
+        target = (uid or self.uid).strip()
+        if not target:
+            return {}
+        try:
+            html = self.get_html(f"/user/{target}")
+        except Exception:  # noqa: BLE001
+            return {}
+        data = extract_lentille(html)
+        if not data:
+            return {}
+        raw = (data.get("data") or {}).get("dailyCounts") or {}
+
+        out: dict[str, int] = {}
+        if isinstance(raw, dict):
+            for day, pair in raw.items():
+                n = 0
+                if isinstance(pair, list) and len(pair) >= 2:
+                    # [提交数, 通过数]，取通过数
+                    try:
+                        n = int(pair[1])
+                    except (TypeError, ValueError):
+                        n = 0
+                elif isinstance(pair, (int, float)):
+                    n = int(pair)
+                if day:
+                    out[str(day)] = n
+        return out
+
     # -- 提交 -------------------------------------------------------------
+
+    def fetch_recent(self, since_ts: int = 0, pages: int = 2) -> list[Submission]:
+        """只拉最近几页，用于高频轮询。
+
+        全量是 30 页，每 10 秒跑一次不现实（而且容易被风控）。
+        这里只翻前两页，碰到比 since_ts 更早的就停。
+        """
+        if not self.has_auth():
+            return []
+        if not self.uid:
+            self.uid = self.whoami() or ""
+        if not self.uid:
+            return []
+
+        out: list[Submission] = []
+        for page in range(1, pages + 1):
+            try:
+                html = self.get_html(
+                    f"/record/list",
+                    params={"page": page, "user": self.uid},
+                )
+            except Exception:  # noqa: BLE001
+                break
+
+            data = extract_lentille(html)
+            if not data:
+                break
+            block = ((data.get("data") or {}).get("records") or {})
+            rows = block.get("result") or []
+            if not rows:
+                break
+
+            oldest_on_page = None
+            for row in rows:
+                ts = int(row.get("submitTime") or 0)
+                if oldest_on_page is None or ts < oldest_on_page:
+                    oldest_on_page = ts
+                if since_ts and ts <= since_ts:
+                    continue
+                prob = row.get("problem") or {}
+                local_id = prob.get("pid") or ""
+                if not local_id:
+                    continue
+                verdict = VERDICT_MAP.get(row.get("status"), "")
+                if not verdict:
+                    continue
+                out.append(Submission(
+                    oj="luogu",
+                    local_id=local_id,
+                    verdict=verdict,
+                    submitted_at=ts,
+                    title=prob.get("name") or "",
+                ))
+
+            # 这一页已经比 since 还旧了，后面不用翻
+            if since_ts and oldest_on_page and oldest_on_page <= since_ts:
+                break
+
+        self._sync_c3vk_from_jar()
+        return out
 
     def fetch_submissions(self, pages: int = 30) -> list[Submission]:
         """拉用户提交记录。必须登录。"""

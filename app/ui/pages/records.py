@@ -1,6 +1,6 @@
 # Copyright (C) 2026 BQ
 #
-# 本文件是「练题台 · Better CP Learner」的一部分。
+# 本文件是「Better CPP Learner」的一部分。
 #
 # 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
 # 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
@@ -34,13 +34,14 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
-    QComboBox, QHBoxLayout, QLabel, QLineEdit, QListView, QStyle,
-    QStyledItemDelegate, QVBoxLayout, QWidget,
+    QComboBox, QHBoxLayout, QLabel, QLineEdit, QListView, QPushButton,
+    QStyle, QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 
 from app import config as cfg
 from app.ui.state import AppState
 from app.ui.theme import P
+from app.ui.widgets.summarylist import ProblemSummaryView
 
 ROW_HEIGHT = 30
 HEAD_HEIGHT = 26
@@ -217,6 +218,7 @@ class RecordsPage(QWidget):
         self._filter_verdict = "全部"
         self._search = ""
         self._shown = self.PAGE
+        self._mode = "subs"
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -242,6 +244,22 @@ class RecordsPage(QWidget):
         bar.addWidget(self.verdict_combo)
 
         bar.addStretch(1)
+
+        # 视图切换：按提交看流水账 / 按题目看结论
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("按提交", "subs")
+        self.mode_combo.addItem("按题目", "problems")
+        self.mode_combo.setToolTip(
+            "按提交是流水账；按题目看这题试了几次、最后过没过")
+        self.mode_combo.currentIndexChanged.connect(self._on_mode)
+        bar.addWidget(self.mode_combo)
+
+        self.btn_manual = QPushButton("记一题")
+        self.btn_manual.setToolTip(
+            "同步拿不到的题从这里记：校内 OJ、线下赛、纸面推导")
+        self.btn_manual.clicked.connect(self._open_manual_log)
+        bar.addWidget(self.btn_manual)
+
         self.count_label = QLabel("")
         self.count_label.setStyleSheet(f"color:{P.dim2}; font-size:11px;")
         bar.addWidget(self.count_label)
@@ -267,6 +285,13 @@ class RecordsPage(QWidget):
         self.view.setItemDelegate(RecordDelegate(self))
         self.view.doubleClicked.connect(self._on_activated)
         outer.addWidget(self.view, 1)
+
+        # 按题目聚合的视图，跟上面那个叠在同一个位置，切换显示
+        self.summary_view = ProblemSummaryView(
+            on_open=self.state.open_problem, parent=self)
+        self.summary_view.setVisible(False)
+        self.summary_view.doubleClicked.connect(self._on_summary_activated)
+        outer.addWidget(self.summary_view, 1)
 
         self._all_rows: list[Row] = []
         self._all_subs: list[Any] = []
@@ -294,9 +319,39 @@ class RecordsPage(QWidget):
             s = self.model.subs[row.sub_index]
             self.state.open_problem(s.oj, s.local_id)
 
+    def _on_summary_activated(self, index: QModelIndex) -> None:
+        r = index.data(Qt.UserRole)
+        if r:
+            self.state.open_problem(r.get("oj", ""), r.get("local_id", ""))
+
+    def _on_mode(self) -> None:
+        mode = self.mode_combo.currentData()
+        self._mode = mode
+        self.view.setVisible(mode == "subs")
+        self.summary_view.setVisible(mode == "problems")
+        # 「按题目」时，状态筛选的含义变了：过了 / 没过
+        self.verdict_combo.clear()
+        if mode == "problems":
+            self.verdict_combo.addItems(["全部", "过了", "没过"])
+        else:
+            self.verdict_combo.addItems(
+                ["全部", "AC", "WA", "TLE", "RE", "MLE", "CE"])
+        self.refresh()
+
+    def _open_manual_log(self) -> None:
+        from app.ui.pages.manual_log import ManualLogDialog
+
+        dlg = ManualLogDialog(self.state, self)
+        if dlg.exec():
+            self.refresh()
+
     # -- 刷新 ------------------------------------------------------------
 
     def refresh(self) -> None:
+        if self._mode == "problems":
+            self._refresh_problems()
+            return
+
         store = self.state.store
         subs = store.get_submissions()
 
@@ -345,6 +400,34 @@ class RecordsPage(QWidget):
                 rows.append(Row(kind="sub", sub_index=i))
 
         self.model.set_data(rows, window)
+
+    def _refresh_problems(self) -> None:
+        """按题目聚合的刷新。"""
+        store = self.state.store
+        oj = ""
+        if self._filter_oj == "洛谷":
+            oj = "luogu"
+        elif self._filter_oj == "Codeforces":
+            oj = "codeforces"
+
+        v = self._filter_verdict
+        verdict = ""
+        if v == "过了":
+            verdict = "solved"
+        elif v == "没过":
+            verdict = "unsolved"
+        elif v != "全部":
+            verdict = ""   # 按题目时不支持单条状态筛选
+
+        rows = store.problem_summary(oj=oj or None, verdict=verdict or None,
+                                     search=self._search)
+        self.summary_view.set_rows(rows)
+
+        solved = sum(1 for r in rows if r["solved"])
+        self.count_label.setText(
+            f"{len(rows)} 道题，过了 {solved} 道"
+            if rows else "没有符合条件的题"
+        )
 
     def wheelEvent(self, event) -> None:  # noqa: N802
         """滚到底附近就再多加载一批。"""

@@ -1,6 +1,6 @@
 # Copyright (C) 2026 BQ
 #
-# 本文件是「练题台 · Better CP Learner」的一部分。
+# 本文件是「Better CPP Learner」的一部分。
 #
 # 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
 # 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
@@ -109,6 +109,8 @@ class TopicsPage(QWidget):
     # -- 刷新 ------------------------------------------------------------
 
     def refresh(self) -> None:
+        from app.core.analysis import compute_weakness, today_str
+
         store = self.state.store
         subs = store.get_submissions()
 
@@ -126,54 +128,39 @@ class TopicsPage(QWidget):
         probs = store.get_problems(pids)
         ac_pids = {s.pid for s in subs if s.verdict == "AC"}
 
+        report = compute_weakness(subs, probs)
+
         total = len(pids)
         ac = len(ac_pids)
         items = [
             ("做过的题", f"{total}", P.txt),
             ("过了的", f"{ac}", P.ok),
             ("没过", f"{total - ac}", P.bad),
-            ("通过率", f"{ac / total * 100:.0f}%" if total else "0%", P.txt),
+            ("知识点", f"{len(report.tags)}", P.txt),
             ("总提交", f"{len(subs)}", P.txt),
         ]
         self._build_summary(items)
 
-        buckets: dict[str, list[tuple[str, bool]]] = {}
-        untagged = 0
-        for pid in pids:
-            p = probs.get(pid)
-            ok = pid in ac_pids
-            if not p or not p.tags:
-                untagged += 1
-                continue
-            for tag in p.tags:
-                buckets.setdefault(tag, []).append((pid, ok))
+        self.summary.body.addWidget(make_label(
+            "下面每题数是「为这个知识点做过多少道不同的题」，"
+            "条的长短按最多的那一类比。颜色看 AC 率：绿=顺、黄=一般、红=卡。",
+            P.dim2, 10))
 
-        ranked = []
-        for tag, rows in buckets.items():
-            ok_n = sum(1 for _, o in rows if o)
-            ranked.append((tag, ok_n, len(rows), rows))
-        ranked.sort(key=lambda x: (x[1] / x[2], -x[2]))
-        self._ranked = ranked
+        self._ranked = report.tags
+        self._fill_rank(report.tags, report.overall_rate)
 
-        self._fill_rank(ranked)
-
-        if ranked:
+        if report.tags:
             keep = self._current_tag if self._current_tag in {
-                r[0] for r in ranked
-            } else ranked[0][0]
+                r.tag for r in report.tags
+            } else report.tags[0].tag
             self._current_tag = keep
-            target = next(r for r in ranked if r[0] == keep)
-            self._fill_tag_detail(target[0], target[3])
+            target = next(r for r in report.tags if r.tag == keep)
+            self._fill_tag_from_stat(target)
         else:
             clear_layout(self.detail_box)
             self.detail_box.addWidget(make_label(
-                "题目标签还没抓到。洛谷题目的标签要逐题抓，"
-                "同步时会慢慢补上。", P.dim2, 11))
-
-        if untagged:
-            self.summary.body.addWidget(make_label(
-                f"有 {untagged} 道题还没有标签信息，不进统计。",
-                P.dim2, 10))
+                "同一类题至少做过几次才排得出来。"
+                "题目标签还没抓到的也不进统计。", P.dim2, 11))
 
     def _build_summary(self, items) -> None:
         row = QHBoxLayout()
@@ -199,52 +186,88 @@ class TopicsPage(QWidget):
                 row.addWidget(sep)
         self.summary.body.addLayout(row)
 
-    def _fill_rank(self, ranked) -> None:
+    def _fill_rank(self, ranked, overall: float = 0.0) -> None:
+        """每个知识点做了多少道题。
+
+        以前这里显示的是真实 AC 率百分比。但百分比有个问题：它回答的是
+        「我过得顺不顺」，不是你问的「我为这个知识点刷了多少题」。
+        对着一个 30% 的条，你看不出那背后是 3 道还是 30 道——而这两件事
+        对「该不该继续练这个知识点」的结论完全不同。
+
+        现在显示题数，条的长度按「最多的那个知识点」归一化，颜色仍然
+        反映 AC 率（绿=顺，黄=一般，红=卡）。
+        """
         clear_layout(self.rank_box)
 
         if not ranked:
             self.rank_box.addWidget(make_label(
-                "同一类题至少做过一道才排得出来。", P.dim2, 11))
+                "同一类题至少做过几次才排得出来。", P.dim2, 11))
             return
 
-        for tag, ok_n, total, rows in ranked[:14]:
-            ratio = ok_n / total
-            if ratio < 0.5:
+        shown = ranked[:14]
+        # 条长按最多的那类归一化，这样一眼能看出「哪一类刷得最多」
+        most = max(len(s.problems) for s in shown) or 1
+
+        for st in shown:
+            n_prob = len(st.problems)
+            n_solved = len(st.solved)
+            rate = st.ac_rate
+
+            # 颜色反映的是「过得顺不顺」，不是题数
+            if rate < 0.4:
                 c1, c2 = "#ef8a8a", P.bad
-            elif ratio < 0.7:
+            elif rate < overall:
                 c1, c2 = "#f3c060", P.warn
             else:
                 c1, c2 = "#86d9a8", P.ok
 
-            row = ProgressRow(tag, ratio, f"{ratio * 100:.0f}%", c1, c2)
+            ratio = n_prob / most
+            row = ProgressRow(
+                st.tag, ratio,
+                f"{n_prob} 道", c1, c2)
             row.setFixedHeight(28)
-            row.setToolTip(f"{tag}：{total} 道题，过了 {ok_n} 道")
+
+            gap_pp = (overall - rate) * 100
+            hint = (
+                f"{st.tag}：做过 {n_prob} 道，过了 {n_solved} 道\n"
+                f"{st.attempts} 次提交，AC {st.ac} 次"
+                f"（真实 AC 率 {rate * 100:.0f}%）\n"
+            )
+            if gap_pp > 1:
+                hint += f"比你平均低 {gap_pp:.0f} 个百分点"
+            elif gap_pp < -1:
+                hint += f"比你平均高 {-gap_pp:.0f} 个百分点"
+            else:
+                hint += "跟你的平均差不多"
+            row.setToolTip(hint)
             row.setCursor(Qt.PointingHandCursor)
             row.mouseReleaseEvent = (  # type: ignore[method-assign]
-                lambda e, t=tag, r=rows: self._select_tag(t, r)
+                lambda e, s=st: self._select_stat(s)
             )
             self.rank_box.addWidget(row)
 
-    def _select_tag(self, tag: str, rows) -> None:
-        self._current_tag = tag
-        self._fill_tag_detail(tag, rows)
+    def _select_stat(self, st) -> None:
+        self._current_tag = st.tag
+        self._fill_tag_from_stat(st)
 
-    def _fill_tag_detail(self, tag: str, rows) -> None:
+    def _fill_tag_from_stat(self, st) -> None:
+        """某个知识点下的题目列表。"""
         store = self.state.store
-        pids = [pid for pid, _ in rows]
+        pids = sorted(st.problems)
         probs = store.get_problems(pids)
         latest = store.last_verdict_map(pids)
 
         clear_layout(self.detail_box)
 
-        head = QLabel(f"{tag}　{len(rows)} 道")
+        head = QLabel(
+            f"{st.tag}　做过 {len(pids)} 道，过了 {len(st.solved)} 道")
         head.setStyleSheet(
             f"color:{P.accent}; font-size:12px; padding-bottom:4px;")
         self.detail_box.addWidget(head)
 
-        ordered = sorted(rows, key=lambda x: (x[1], x[0]))
         objs = []
-        for pid, _ok in ordered:
+        # 没过过的排前面——先看不会的
+        for pid in sorted(pids, key=lambda k: (k in st.solved, k)):
             p = probs.get(pid)
             objs.append(p if p else _StubProblem(pid))
 

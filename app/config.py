@@ -1,6 +1,6 @@
 # Copyright (C) 2026 BQ
 #
-# 本文件是「练题台 · Better CP Learner」的一部分。
+# 本文件是「Better CPP Learner」的一部分。
 #
 # 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
 # 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
@@ -19,7 +19,7 @@ import os
 import sys
 from pathlib import Path
 
-from app import __app_name_en__, __version__
+from app import __app_name_en__, __app_short__, __version__
 
 
 def is_frozen() -> bool:
@@ -34,6 +34,55 @@ def app_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+# 改过名。旧目录里的数据要自动搬过来，不能让人重装一次就丢题单。
+_OLD_DIR_NAMES = ("Better CPP Learner", "Better CPP Learner")
+
+
+def _migrate_old_data(base: Path, target: Path) -> None:
+    """把旧名字的数据目录搬过来。
+
+    只在**新目录里还没有数据库**的时候搬——已经用过新版了就别再覆盖，
+    否则第二次启动会把旧数据糊到新数据上。
+
+    用 move 而不是 copy：数据可能有几百 MB（含内嵌浏览器缓存），
+    搬完就删旧的，顺便不留下两套互相打架的数据。
+    """
+    db = target / "learner.db"
+    if db.exists():
+        return
+
+    import logging
+    import shutil
+
+    log = logging.getLogger(__name__)
+
+    for old_name in _OLD_DIR_NAMES:
+        old = base / old_name
+        if not old.is_dir() or old.resolve() == target.resolve():
+            continue
+        if not (old / "learner.db").exists():
+            continue
+
+        log.info("迁移旧数据目录 %s -> %s", old, target)
+        try:
+            # 逐个搬，别整个目录 move：新目录可能已经有 logs 这类空壳
+            for item in old.iterdir():
+                dest = target / item.name
+                if dest.exists():
+                    continue
+                shutil.move(str(item), str(dest))
+            # 剩下的空壳删掉
+            try:
+                if not any(old.iterdir()):
+                    old.rmdir()
+            except OSError:
+                pass
+            return
+        except Exception as e:  # noqa: BLE001
+            log.warning("迁移失败（不影响使用）：%s", e)
+            return
+
+
 def data_dir() -> Path:
     """用户数据目录，放数据库、登录态、日志。
 
@@ -42,10 +91,13 @@ def data_dir() -> Path:
     """
     base = os.environ.get("LOCALAPPDATA")
     if base:
-        d = Path(base) / __app_name_en__
+        root = Path(base)
+        d = root / __app_name_en__
     else:
-        d = Path.home() / f".{__app_name_en__.lower()}"
+        root = Path.home()
+        d = root / f".{__app_name_en__.lower()}"
     d.mkdir(parents=True, exist_ok=True)
+    _migrate_old_data(root, d)
     return d
 
 
@@ -92,8 +144,10 @@ def resource_path(relative: str) -> Path:
 # 常量
 # ---------------------------------------------------------------------------
 
-APP_NAME = "练题台"
+APP_NAME = "Better CPP Learner"
 APP_NAME_EN = __app_name_en__
+# 侧栏顶部那个位置窄，用缩写
+APP_SHORT = __app_short__
 VERSION = __version__
 
 # GitHub 仓库，更新器从这里查新版
@@ -129,3 +183,55 @@ VERDICT_STYLE = {
     "OLE": ("OLE", "#64748b", "#f1f4f8"),
     "PE": ("PE", "#64748b", "#f1f4f8"),
 }
+
+
+# ---------------------------------------------------------------------------
+# Codeforces 段位
+# ---------------------------------------------------------------------------
+# CF 的 rating 是有明确档位的，但界面上光显示一个数字（比如 1479），
+# 不打竞赛的人根本不知道这算好还是差。所以把档位和颜色都定出来。
+
+from dataclasses import dataclass as _dc
+
+
+@_dc(frozen=True)
+class RatingTier:
+    score: int      # 这个档位的起点
+    name: str       # 段位名
+    cn: str         # 中文说明
+    color: str      # 主色（跟 CF 官网一致）
+
+
+RATING_TIERS: list[RatingTier] = [
+    RatingTier(0, "Newbie", "灰", "#808080"),
+    RatingTier(1200, "Pupil", "绿", "#008000"),
+    RatingTier(1400, "Specialist", "青", "#03a89e"),
+    RatingTier(1600, "Expert", "蓝", "#0000ff"),
+    RatingTier(1900, "Candidate Master", "紫", "#aa00aa"),
+    RatingTier(2100, "Master", "橙", "#ff8c00"),
+    RatingTier(2300, "International Master", "橙", "#ff8c00"),
+    RatingTier(2400, "Grandmaster", "红", "#ff0000"),
+    RatingTier(2600, "International Grandmaster", "红", "#ff0000"),
+    RatingTier(3000, "Legendary Grandmaster", "暗红", "#8b0000"),
+]
+
+
+def rating_tier(score: int) -> RatingTier:
+    """分数 -> 段位。低于 0 或者没分数按最低档算。"""
+    tier = RATING_TIERS[0]
+    for t in RATING_TIERS:
+        if score >= t.score:
+            tier = t
+        else:
+            break
+    return tier
+
+
+def rating_color(score: int) -> str:
+    return rating_tier(score).color
+
+
+def rating_label(score: int) -> str:
+    """给界面用的一句话，比如「1479 · Specialist (青)」。"""
+    t = rating_tier(score)
+    return f"{score} · {t.name}（{t.cn}）"

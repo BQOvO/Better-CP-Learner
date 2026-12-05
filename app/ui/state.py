@@ -1,6 +1,6 @@
 # Copyright (C) 2026 BQ
 #
-# 本文件是「练题台 · Better CP Learner」的一部分。
+# 本文件是「Better CPP Learner」的一部分。
 #
 # 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
 # 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
@@ -34,21 +34,23 @@ class AppState(QObject):
     auto_sync_changed = Signal()     # 自动同步间隔改了
     theme_changed = Signal(str)      # 主题变了
     scale_changed = Signal(float)    # 界面缩放变了
-    push_received = Signal(str)      # 浏览器推过来一条数据（pid 或空）
+    toast = Signal(str, str)         # 右下角小提示 (文字, 类型 ok/info/warn)
 
     def __init__(self, store: Store, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
         self.store = store
-        self.bridge = None           # BridgeServer，由主窗口装上
+        self.poller = None           # FastPoller，高频轮询
+        # 上次同步每个平台的结果，设置页直接显示，不用去猜哪一环坏了
+        self.last_sync_steps: dict[str, str] = {}
 
-    def notify_push(self, focus: str = "") -> None:
-        """浏览器推过来东西了：让界面知道。
+    def notify_toast(self, text: str, kind: str = "info") -> None:
+        """右下角弹一句话。
 
-        注意这可能从 HTTP 线程调过来。Qt 信号跨线程发是安全的（会排队），
-        所以这里只发信号，不直接碰控件。
+        为什么要这个：设比赛提醒、记完一题这类操作，结果就该当场看到。
+        以前只写库不吭声，人点完毫无反应，会以为按钮坏了。
         """
-        self.push_received.emit(focus)
-        self.data_changed.emit()
+        self.toast.emit(text, kind)
+
 
     # -- 主题 -------------------------------------------------------------
 
@@ -127,10 +129,21 @@ class AppState(QObject):
 
     @property
     def luogu_cookies(self) -> dict[str, str]:
-        return {
+        """给 requests 用的 cookie 字典。
+
+        必须带上 `_uid`。之前漏了它，后果是：
+        `LuoguSource.is_guest()` 读不到 _uid，只能返回 False（保守），
+        然后 check_login 拿到的是游客页面，报一句笼统的「登录态无效」——
+        人看着就是「我明明登录了，怎么还说不行」。
+        """
+        d = {
             "__client_id": self.luogu_client_id,
             "C3VK": self.luogu_c3vk,
         }
+        uid = self.luogu_stored_uid
+        if uid:
+            d["_uid"] = uid
+        return d
 
     @property
     def has_luogu_auth(self) -> bool:

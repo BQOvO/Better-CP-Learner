@@ -1,6 +1,6 @@
 # Copyright (C) 2026 BQ
 #
-# 本文件是「练题台 · Better CP Learner」的一部分。
+# 本文件是「Better CPP Learner」的一部分。
 #
 # 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
 # 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
@@ -29,9 +29,14 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
+from app import config as cfg
 from app.ui.theme import P
 
 CELL = 13
+# 窗口很窄时格子最小缩到这么大，再小就点不中了
+MIN_CELL = 6
+# 最少显示几行（星期）
+MIN_ROWS = 3
 GAP = 3
 
 
@@ -58,8 +63,19 @@ class HeatmapWidget(QWidget):
         self.update()
 
     def _refresh_geometry(self) -> None:
-        self.setMinimumHeight(7 * (CELL + GAP))
-        self.setMinimumWidth(self._weeks * (CELL + GAP))
+        """高度按行数定；**宽度不设下限**。
+
+        高度必须保证 7 行（周一到周日）都放得下。以前 MIN_ROWS=3，
+        最小高度只有 48px，控件被压矮的时候下面几行（周末）就没了，
+        看着像「有些日期不存在」。
+
+        宽度反过来不设下限：宁可格子小，也不能少画几周。
+
+        高度给得比「刚好放下」更宽松一点（每格按 CELL 算），
+        否则格子会被压成又扁又宽的条，看着像虚线不像格子。
+        """
+        self.setMinimumHeight(7 * (CELL + GAP) + 8)
+        self.setMinimumWidth(MIN_CELL * self._weeks)
 
     def set_data(self, counts: dict[str, int], weeks: int = 53) -> None:
         """counts 的键是 'YYYY-MM-DD'。"""
@@ -104,6 +120,22 @@ class HeatmapWidget(QWidget):
             grid.append(col)
         return start, grid
 
+    def _cell_size(self) -> tuple[float, float]:
+        """按当前控件宽度算格子多大。
+
+        用户可能把窗口拉得很窄，也可能拉得很宽。硬用固定的 13px 的话，
+        窄了会被切掉，宽了又留一大片空白。所以让格子自己伸缩。
+
+        注意下限是 2px 而不是 6px：设成 6 的话，宽度不够时算出来的
+        格子仍然比可用空间宽，后面的列就挤出画面、整列日期看不见。
+        宁可格子小到看不清，也不能少画一天——热力图少一格就是骗人。
+        """
+        w = max(1, self.width())
+        gap = max(1.0, min(GAP, w / self._weeks / 4))
+        # 53 周 + 中间的间距
+        cell = (w - (self._weeks - 1) * gap) / self._weeks
+        return max(2.0, min(CELL, cell)), gap
+
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
@@ -114,14 +146,25 @@ class HeatmapWidget(QWidget):
 
         start, grid = self._layout()
         colors = [P.heat0, P.heat1, P.heat2, P.heat3, P.heat4]
+        cell, gap = self._cell_size()
+
+        # 每行（星期）的高度也跟着算。以前纵向用 CELL 固定值，
+        # 控件高度不够时下面几行就被切掉——周末那两天看不到。
+        rows = 7
+        v_gap = max(1.0, min(gap, (self.height() - rows * 2) / rows / 4))
+        v_cell = (self.height() - (rows - 1) * v_gap) / rows
+        v_cell = max(2.0, min(cell, v_cell))
 
         for w, col in enumerate(grid):
             for d, day in enumerate(col):
                 if day is None:
                     continue
-                x = w * (CELL + GAP)
-                y = d * (CELL + GAP)
-                rect = QRectF(x, y, CELL, CELL)
+                x = w * (cell + gap)
+                y = d * (v_cell + v_gap)
+                # 越界的列/行不再跳过——以前这里 continue 掉了，
+                # 结果窄一点的窗口最后几周整列不画，看着像「日期丢了」。
+                # 现在照画，让 QPainter 自己裁到控件边界内。
+                rect = QRectF(x, y, cell, v_cell)
                 n = self._data.get(day, 0)
                 lv = self._level(n)
                 c = QColor(colors[lv])
@@ -135,8 +178,12 @@ class HeatmapWidget(QWidget):
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         pos = event.position()
-        w = int(pos.x() // (CELL + GAP))
-        d = int(pos.y() // (CELL + GAP))
+        cell, gap = self._cell_size()
+        rows = 7
+        v_gap = max(1.0, min(gap, (self.height() - rows * 2) / rows / 4))
+        v_cell = max(2.0, min(cell, (self.height() - (rows - 1) * v_gap) / rows))
+        w = int(pos.x() // (cell + gap))
+        d = int(pos.y() // (v_cell + v_gap))
         start, grid = self._layout()
         if 0 <= w < len(grid) and 0 <= d < 7:
             day = grid[w][d]
@@ -200,14 +247,16 @@ class BarChart(QWidget):
                 painter.setPen(Qt.NoPen)
             elif self._highlight_last and i == n - 1:
                 grad = QLinearGradient(x, y, x, h)
-                grad.setColorAt(0, QColor("#f0b429"))
-                grad.setColorAt(1, QColor("#d97706"))
+                grad.setColorAt(0, QColor(P.warn))
+                grad.setColorAt(1, QColor(P.warn))
                 painter.setBrush(QBrush(grad))
                 painter.setPen(Qt.NoPen)
             else:
+                # 颜色跟着主题走。以前写死成 #7ba6ec→#2563eb，
+                # 换个主题就还是那条亮蓝，跟整套配色打架。
                 grad = QLinearGradient(x, y, x, h)
-                grad.setColorAt(0, QColor("#7ba6ec"))
-                grad.setColorAt(1, QColor("#2563eb"))
+                grad.setColorAt(0, QColor(P.heat2))
+                grad.setColorAt(1, QColor(P.accent))
                 painter.setBrush(QBrush(grad))
                 painter.setPen(Qt.NoPen)
 
@@ -248,11 +297,15 @@ class LineChart(QWidget):
 
         w, h = self.width(), self.height()
         vals = [v for _, v in self._points]
-        vmin, vmax = min(vals), max(vals)
-        span = vmax - vmin or 1
-        vmin -= span * 0.15
-        vmax += span * 0.15
-        rng = vmax - vmin or 1
+
+        # 纵轴永远按 CF 的段位边界取整，别跟着数据缩放。
+        # 以前是全自适应：同样一段 40 分的波动，在 1200 和 1900 看着
+        # 幅度一样大，人根本判断不出这涨得算多还是算少。
+        lo = min(vals)
+        hi = max(vals)
+        vmin = max(0, int((lo - 60) // 100) * 100)
+        vmax = int((hi + 60) // 100 + 1) * 100
+        rng = (vmax - vmin) or 1
 
         plot_w = w - self._pad_l - self._pad_r
         plot_h = h - self._pad_t - self._pad_b
@@ -263,6 +316,23 @@ class LineChart(QWidget):
 
         def py(v: float) -> float:
             return self._pad_t + (1 - (v - vmin) / rng) * plot_h
+
+        # 段位分隔线 + 段位名。CF 的分数是有明确档位的，
+        # 光有数字看不出「1479 到底算好还是差」。
+        f_small = QFont(painter.font())
+        f_small.setPointSize(7)
+        for line in cfg.RATING_TIERS:
+            if not (vmin < line.score <= vmax):
+                continue
+            y = py(line.score)
+            painter.setPen(QPen(QColor(line.color), 1, Qt.DotLine))
+            painter.drawLine(QPointF(self._pad_l, y),
+                             QPointF(w - self._pad_r, y))
+            painter.setPen(QColor(line.color))
+            painter.setFont(f_small)
+            painter.drawText(
+                QRectF(w - self._pad_r - 52, y + 1, 50, 12),
+                Qt.AlignRight | Qt.AlignTop, line.name)
 
         # 网格
         painter.setPen(QPen(QColor(P.line), 1, Qt.DashLine))
@@ -295,15 +365,16 @@ class LineChart(QWidget):
         painter.setPen(Qt.NoPen)
         painter.drawPath(area)
 
-        # 线
+        # 线：直折线，不做平滑。CF 的 rating 是离散的几场比赛，
+        # 把点之间画成曲线会让人以为中间也有数据。
         painter.setBrush(Qt.NoBrush)
         painter.setPen(QPen(QColor(P.accent), 1.7))
         painter.drawPath(path)
 
-        # 点：涨绿跌红
+        # 点：涨绿跌红，颜色也标出段位
         for i, (_, v) in enumerate(self._points):
             if i == 0:
-                c = QColor(P.accent)
+                c = QColor(cfg.rating_color(int(v)))
             elif v > vals[i - 1]:
                 c = QColor(P.ok)
             elif v < vals[i - 1]:
@@ -311,8 +382,24 @@ class LineChart(QWidget):
             else:
                 c = QColor(P.dim)
             painter.setBrush(QBrush(c))
-            painter.setPen(Qt.NoPen)
-            painter.drawEllipse(QPointF(px(i), py(v)), 2.4, 2.4)
+            painter.setPen(QPen(QColor(P.panel), 1))
+            painter.drawEllipse(QPointF(px(i), py(v)), 3.0, 3.0)
+
+        # 最后一个点单独标一下分值 + 段位，一眼看到现在多少分
+        last_v = int(vals[-1])
+        painter.setPen(QColor(P.txt))
+        f = QFont(painter.font())
+        f.setPointSize(8)
+        f.setBold(True)
+        painter.setFont(f)
+        txt = f"{last_v}"
+        fm = painter.fontMetrics()
+        tw = fm.horizontalAdvance(txt)
+        tx = min(px(n - 1) - tw / 2, w - self._pad_r - tw)
+        ty = py(last_v) - 8
+        if ty < self._pad_t + 10:
+            ty = py(last_v) + 16
+        painter.drawText(QPointF(max(self._pad_l, tx), ty), txt)
 
         painter.end()
 
