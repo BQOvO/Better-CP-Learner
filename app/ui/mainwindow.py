@@ -39,6 +39,19 @@ from app import config as cfg
 from app.ui.state import AppState
 from app.ui.theme import P, STYLESHEET
 
+# 页面类必须在模块级静态导入。
+# 之前是懒加载 + importlib.import_module("app.ui.pages.xxx") 字符串导入，
+# PyInstaller 静态扫描看不见字符串，打出来的包里根本没这些模块，
+# 结果每个页面都报 "No module named ..."，整个程序等于空壳。
+# 静态 import 之后依赖关系是显式的，打包才能收进去；
+# 而「什么时候真正 new 出页面」还是懒的（见 _build_pages）。
+from app.ui.pages.contests import ContestsPage
+from app.ui.pages.overview import OverviewPage
+from app.ui.pages.records import RecordsPage
+from app.ui.pages.settings import SettingsPage
+from app.ui.pages.trainings import TrainingsPage
+from app.ui.pages.weakness import TopicsPage
+
 # 拖边框缩放时，离边多近算「抓住边了」
 RESIZE_MARGIN = 6
 
@@ -694,14 +707,20 @@ class MainWindow(QMainWindow):
 
         懒加载之后，启动只有概览那一页的成本；点开别的页临时多占一点，
         切走也不回收（回收要重建，来回切会卡），但整体峰值低不少。
+
+        **页面类必须在模块顶部静态 import**（见文件开头）。这里只能用
+        类对象引用，不能写 importlib.import_module("app.ui.pages.xxx")
+        这种字符串动态导入——PyInstaller 靠静态扫描收集依赖，看不见字符串，
+        结果就是打出来的包里根本没有这些模块，每个页面都报
+        「No module named 'app.ui.pages.overview'」。
         """
         self._builders = {
-            "概览": "app.ui.pages.overview:OverviewPage",
-            "题单": "app.ui.pages.trainings:TrainingsPage",
-            "比赛": "app.ui.pages.contests:ContestsPage",
-            "知识点": "app.ui.pages.weakness:TopicsPage",
-            "记录": "app.ui.pages.records:RecordsPage",
-            "设置": "app.ui.pages.settings:SettingsPage",
+            "概览": OverviewPage,
+            "题单": TrainingsPage,
+            "比赛": ContestsPage,
+            "知识点": TopicsPage,
+            "记录": RecordsPage,
+            "设置": SettingsPage,
         }
 
         # 概览是首页，必须马上有
@@ -715,15 +734,10 @@ class MainWindow(QMainWindow):
         if page is not None:
             return page
 
-        spec = self._builders.get(name)
-        if not spec:
+        cls = self._builders.get(name)
+        if cls is None:
             return None
-        mod_name, cls_name = spec.split(":")
         try:
-            import importlib
-
-            mod = importlib.import_module(mod_name)
-            cls = getattr(mod, cls_name)
             page = cls(self.state)
         except Exception as e:  # noqa: BLE001
             logging.getLogger(__name__).warning("页面 %s 建不起来: %s", name, e)

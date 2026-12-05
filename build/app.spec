@@ -50,6 +50,25 @@ hiddenimports = [
     "sqlite3",
     "requests",
     "urllib3",
+    # 页面模块显式列出来。
+    # 1.0.0 出过一个事故：mainwindow 用 importlib.import_module("app.ui.pages.xxx")
+    # 动态导入做懒加载，PyInstaller 静态扫不到字符串，包里没这些模块，
+    # 结果打包版每个页面都「No module named」，整个程序等于空壳。
+    # 现在已经改成模块级静态 import，正常能被收集到；这里再写一遍是
+    # 双保险——将来谁再改成动态导入也不会又炸一次。
+    "app.ui.pages.overview",
+    "app.ui.pages.trainings",
+    "app.ui.pages.contests",
+    "app.ui.pages.weakness",
+    "app.ui.pages.records",
+    "app.ui.pages.settings",
+    "app.ui.pages.login_dialog",
+    "app.ui.pages.manual_log",
+    "app.ui.pages.sync_worker",
+    "app.core.poller",
+    "app.core.cookies",
+    "app.core.pack",
+    "app.core.analysis",
 ]
 
 # 明确排除，减点体积（用不到的东西）
