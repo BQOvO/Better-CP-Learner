@@ -1,6 +1,6 @@
 # Copyright (C) 2026 BQ
 #
-# 本文件是「练题台 · Better CP Learner」的一部分。
+# 本文件是「Better CPP Learner」的一部分。
 #
 # 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
 # 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
@@ -14,15 +14,22 @@
 """洛谷标签表。
 
 洛谷有一份官方的标签字典：https://www.luogu.com.cn/_lfe/tags
-505 条，每条有 id / name / type / parent。题目标签里给的是 id+name，
-但不同接口给的形态不太一样，有时候只有 name，有时候只有 id。
+505 条，每条有 id / name / type / parent。
 
-有了这份表就能：
-  - 把 id 翻译成中文名
-  - 把英文标签对回中文（CF 的 tag 也靠自己的映射表处理）
-  - 拿 parent 做二级分类，比如「图论」下面挂着「最短路」「最小生成树」
+**type 是分层的，这一条以前没管，导致弱项统计一直是脏的：**
 
-这份表缓存在数据库里，一天同步一次就够，不用每次抓题都去拉。
+    type=2  知识点    模拟、贪心、动态规划 DP、图论、二分……
+    type=3  赛事来源  NOIP 提高组、USACO、各省省选……
+    type=4  年份      1997、2020……
+    type=5  题目特性  交互题、提交答案、O2优化……
+    type=6  分类目录  算法、数据结构、来源、时间……
+
+题目的 tags 字段里这几类混在一起给。以前只过滤了「纯数字」，
+于是「NOIP 提高组」「O2优化」全都进了知识点统计——「模拟」的通过率
+被一堆赛事标签稀释掉，弱项排行自然不准。
+
+现在按 type 区分：算知识点时只要 type=2 的（外加 parent 是知识点的
+子标签）。别的类型留着有用（比如按赛事筛选），但不进弱项。
 """
 
 from __future__ import annotations
@@ -34,6 +41,13 @@ from typing import Optional
 from app.sources.http import get_json, make_session
 
 TAGS_URL = "https://www.luogu.com.cn/_lfe/tags"
+
+# 标签类型
+TYPE_KNOWLEDGE = 2      # 知识点：模拟、贪心、DP……
+TYPE_SOURCE = 3         # 赛事来源：NOIP 提高组、USACO……
+TYPE_YEAR = 4           # 年份
+TYPE_FEATURE = 5        # 题目特性：交互题、O2优化……
+TYPE_CATEGORY = 6       # 分类目录：算法、数据结构……
 
 # 本地兜底：万一网络挂了，至少这些常见标签能翻译
 FALLBACK = {
@@ -65,6 +79,22 @@ def fetch_tags(force: bool = False) -> list[dict]:
         return []
 
 
+def tag_type_map(force: bool = False) -> dict[int, int]:
+    """id -> type。"""
+    out: dict[int, int] = {}
+    for t in fetch_tags(force):
+        try:
+            out[int(t["id"])] = int(t.get("type")) if t.get("type") is not None else -1
+        except (TypeError, ValueError, KeyError):
+            continue
+    return out
+
+
+def knowledge_ids(force: bool = False) -> set[int]:
+    """哪些 id 是真正的知识点（type=2）。"""
+    return {tid for tid, tp in tag_type_map(force).items() if tp == TYPE_KNOWLEDGE}
+
+
 def tag_name_map(force: bool = False) -> dict[int, str]:
     """id -> 中文名。"""
     return {
@@ -85,45 +115,64 @@ def tag_parent_map(force: bool = False) -> dict[int, int]:
     return out
 
 
-def normalize_tags(raw_tags) -> list[str]:
+def normalize_tags(raw_tags, knowledge_only: bool = True) -> list[str]:
     """把各种形态的标签统一成中文名字符串列表。
 
     洛谷的标签在不同接口里长得不一样，实测见过三种：
       - [1, 31, 83]                整数 id（题目页、题单页都是这种）
       - {"id": 1, "name": "模拟"}   对象
       - "模拟"                      已经是字符串
+
+    knowledge_only=True 时只留知识点（type=2），把赛事来源、年份、
+    题目特性滤掉——不然「NOIP 提高组」「2020」「O2优化」会混进
+    知识点统计，把「模拟」的真实通过率稀释掉。
     """
     if not raw_tags:
         return []
 
     name_map = tag_name_map()
+    keep: Optional[set[int]] = knowledge_ids() if knowledge_only else None
     out: list[str] = []
+    seen: set[str] = set()
 
     for t in raw_tags:
         name = ""
+        tid: Optional[int] = None
 
         if isinstance(t, bool):
             continue
         elif isinstance(t, int):
-            # 最常见的一种：裸 id
+            tid = t
             name = name_map.get(t, "")
         elif isinstance(t, str):
             s = t.strip()
-            # 纯数字字符串也当 id 处理
             if s.isdigit():
-                name = name_map.get(int(s), "")
+                tid = int(s)
+                name = name_map.get(tid, "")
             else:
                 name = s
         elif isinstance(t, dict):
             name = (t.get("name") or "").strip()
-            if not name and t.get("id") is not None:
+            raw_id = t.get("id")
+            if raw_id is not None:
                 try:
-                    name = name_map.get(int(t["id"]), "")
+                    tid = int(raw_id)
                 except (TypeError, ValueError):
-                    name = ""
+                    tid = None
+            if not name and tid is not None:
+                name = name_map.get(tid, "")
 
-        # 去掉空名和纯数字（那多半是年份、赛事编号，不是知识点）
-        if name and name not in out and not name.isdigit():
+        if not name or name.isdigit():
+            continue
+
+        # 拿到了 id 且要求只要知识点，就按 type 过一遍。
+        # 名字是字符串、查不到 id 的（CF 翻译过来的标签）照留——
+        # 那些本来就是知识点。
+        if keep is not None and tid is not None and tid not in keep:
+            continue
+
+        if name not in seen:
+            seen.add(name)
             out.append(name)
 
     return out

@@ -1,6 +1,6 @@
 # Copyright (C) 2026 BQ
 #
-# 本文件是「练题台 · Better CP Learner」的一部分。
+# 本文件是「Better CPP Learner」的一部分。
 #
 # 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
 # 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
@@ -34,6 +34,9 @@ class SyncResult:
     contests: int = 0
     problems_cached: int = 0
     errors: list[str] = field(default_factory=list)
+    # 每个平台到底发生了什么。出问题时不用猜是哪一环坏的。
+    # 例：{"codeforces": "成功 8573 条", "luogu": "跳过：登录态无效"}
+    steps: dict[str, str] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -74,14 +77,17 @@ class Syncer:
             progress("正在拉 CF 提交记录…", 15)
 
         try:
-            subs = src.fetch_submissions()
+            subs = src.fetch_submissions(
+                progress=lambda t, p: progress(t, p) if progress else None)
         except Exception as e:  # noqa: BLE001
             result.errors.append(f"CF 提交拉取失败：{e}")
+            result.steps["codeforces"] = f"失败：{e}"
             return result
 
         if progress:
             progress(f"写入 {len(subs)} 条提交…", 45)
         n = self.store.replace_submissions("codeforces", subs)
+        result.steps["codeforces"] = f"成功 {len(subs)} 条"
         result.cf_submissions = n
 
         if progress:
@@ -116,20 +122,54 @@ class Syncer:
         return result
 
     def _fill_cf_problems(self, subs: list[Submission]) -> None:
-        """从题库补题名和标签，只补缺的。"""
+        """从 CF 题库补题名和标签。
+
+        CF 的题库接口一次给全量（实测 11549 道，1.6 秒），但以前每次同步
+        都拉一遍、只留自己做过的那几道，剩下的丢掉——下次还得再拉。
+
+        现在改成：拉一次全存进库里，之后缺题直接从库里补。这样
+        「题库」本身也是可用的东西（能搜、能按标签筛、能按难度排），
+        不只是提交记录的附属品。
+
+        多久重拉一次？跟花的钱比，重置一下很便宜：一周一次足够。
+        """
+        import time as _time
+
         need = {s.pid for s in subs}
         have = set(self.store.get_problems(need).keys())
         missing = need - have
-        if not missing:
+
+        # 库里已有的够用了吗？
+        last = self.store.get_setting("cf_problemset_at", "0")
+        try:
+            last_ts = int(last)
+        except ValueError:
+            last_ts = 0
+        fresh = (_time.time() - last_ts) < 7 * 24 * 3600
+
+        if not missing and fresh:
             return
+
         src = CodeforcesSource()
         try:
             all_problems = src.fetch_problemset()
         except Exception:
             return
-        wanted = {p.pid: p for p in all_problems if p.pid in missing}
-        for p in wanted.values():
+        if not all_problems:
+            return
+
+        for p in all_problems:
             self.store.upsert_problem(p)
+        self.store.set_setting("cf_problemset_at", str(int(_time.time())))
+        self.last_problemset_count = len(all_problems)
+
+    def cf_problemset_size(self) -> int:
+        """库里现在有多少道 CF 题。"""
+        with self.store.tx() as c:
+            row = c.execute(
+                "SELECT COUNT(*) n FROM problems WHERE oj='codeforces'"
+            ).fetchone()
+        return int(row["n"]) if row else 0
 
     # -- 洛谷 -------------------------------------------------------------
 
@@ -146,6 +186,7 @@ class Syncer:
                 "洛谷还没登录。去「设置」页点「登录洛谷」，"
                 "在弹出来的窗口里登录一次。"
             )
+            result.steps["luogu"] = "跳过：没登录"
             return result
 
         if src.is_guest():
@@ -153,6 +194,7 @@ class Syncer:
                 "洛谷这边存的是一份游客凭据，拿不到任何提交记录。\n"
                 "去「设置」页点「登录 / 重新登录」，真登一次就好。"
             )
+            result.steps["luogu"] = "跳过：存的是游客凭据"
             return result
 
         if progress:
@@ -165,6 +207,7 @@ class Syncer:
                 "如果反复失败，可能是洛谷改版了，把现象告诉我。"
             )
             result.errors.append(f"洛谷登录态无效（{msg}）。\n{hint}")
+            result.steps["luogu"] = f"失败：{msg}"
             return result
 
         if not src.uid:
@@ -184,6 +227,7 @@ class Syncer:
             progress(f"写入 {len(subs)} 条提交…", 55)
         inserted = self.store.add_submissions(subs)
         result.luogu_submissions = len(subs)
+        result.steps["luogu"] = f"成功 {len(subs)} 条"
 
         if progress:
             progress("正在拉洛谷比赛…", 70)
@@ -212,8 +256,12 @@ class Syncer:
                              progress: Optional[Progress] = None) -> int:
         """给洛谷提交里出现过的题补上题名/难度/标签。
 
-        洛谷单题页要逐题请求，所以只补「库里没有」的，而且设个上限，
-        免得第一次同步就卡在那儿一两分钟。
+        洛谷的批量接口不支持按题号过滤（实测 `pid=P1328` 被忽略，
+        永远返回题库前 50 道），所以只能逐题抓。改用并发 + 限速：
+        串行一次 0.7 秒，300 道要三分半；4 路并发压到一分钟内。
+
+        失败的题不再傻等——连续失败说明被拦了，直接停手，剩下的
+        下次再补。补过的题不会重复抓。
         """
         need = sorted({s.pid for s in subs})
         have = set(self.store.get_problems(need).keys())
@@ -222,22 +270,24 @@ class Syncer:
             return len(have)
 
         MAX_FETCH = 300        # 一次同步最多补这么多
+        batch = missing[:MAX_FETCH]
+        local_ids = [pid.split("-", 1)[1] if "-" in pid else pid
+                     for pid in batch]
+
+        def on_progress(done: int, total: int) -> None:
+            if progress:
+                pct = 82 + int(16 * (done / max(1, total)))
+                progress(f"补题目信息 {done}/{total}", pct)
+
+        found = src.fetch_problems_parallel(
+            local_ids, workers=4, interval=0.12, progress=on_progress)
+
         done = 0
-        total = min(len(missing), MAX_FETCH)
+        for p in found:
+            self.store.upsert_problem(p)
+            done += 1
 
-        for i, pid in enumerate(missing[:MAX_FETCH]):
-            local_id = pid.split("-", 1)[1] if "-" in pid else pid
-            try:
-                p = src.fetch_problem(local_id)
-            except Exception:  # noqa: BLE001
-                p = None
-            if p:
-                self.store.upsert_problem(p)
-                done += 1
-            if progress and i % 10 == 0:
-                pct = 82 + int(16 * (i / max(1, total)))
-                progress(f"补题目信息 {i + 1}/{total}", pct)
-
+        self.last_fill_gap = len(missing) - done
         return len(have) + done
 
     # -- 题单 -------------------------------------------------------------
@@ -284,7 +334,9 @@ class Syncer:
 
         if progress:
             progress("完成", 100)
-        return tid, f"导入 {len(problems)} 道题，其中 {added} 道是新的"
+        # 别报「其中 N 道是新的」。那是给排查问题用的，刷题的人不需要
+        # 知道这个数——导入完了就是完了。
+        return tid, f"导入 {len(problems)} 道题"
 
 
 def _clean_desc(desc: str) -> str:

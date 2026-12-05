@@ -60,8 +60,8 @@ def main() -> int:
     version = read_version()
 
     # 主推安装包。找不到再退回 zip（兼容老流程）。
-    setup_path = DIST / f"CPPLearner-{version}-windows-x64-setup.exe"
-    zip_path = DIST / f"CPPLearner-{version}-windows-x64.zip"
+    setup_path = DIST / f"BCL-{version}-windows-x64-setup.exe"
+    zip_path = DIST / f"BCL-{version}-windows-x64.zip"
 
     if setup_path.exists():
         package = setup_path
@@ -113,8 +113,8 @@ def main() -> int:
                 f"### 安装\n\n"
                 f"1. 下载下面的 `{inst_name}`\n"
                 f"2. 双击运行，按提示装完\n"
-                f"3. 开始菜单或桌面会出现「练题台」\n\n"
-                f"装到 `%LOCALAPPDATA%\\Programs\\Better CP Learner`，"
+                f"3. 开始菜单或桌面会出现「Better CPP Learner」\n\n"
+                f"装到 `%LOCALAPPDATA%\\Programs\\Better CPP Learner`，"
                 f"不需要管理员权限。卸载在「设置 → 应用」里找得到。\n"
             )
         else:
@@ -122,16 +122,16 @@ def main() -> int:
                 f"### 安装\n\n"
                 f"1. 下载下面的 `{inst_name}`\n"
                 f"2. 解压到任意目录\n"
-                f"3. 双击 `CPPLearner.exe`\n"
+                f"3. 双击 `BCL.exe`\n"
             )
         body = args.notes or (
-            f"## 练题台 {version}\n\n"
+            f"## Better CPP Learner {version}\n\n"
             f"{howto}\n"
             f"不用装 Python。第一次用先去「设置」填 CF 用户名、登录洛谷。\n"
         )
         payload = {
             "tag_name": tag,
-            "name": f"练题台 {version}",
+            "name": f"Better CPP Learner {version}",
             "body": body,
             "draft": args.draft,
             "prerelease": False,

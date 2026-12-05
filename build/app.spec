@@ -5,8 +5,8 @@
     pyinstaller build/app.spec --noconfirm --clean
 
 产物：
-    dist/CPPLearner/CPPLearner.exe
-    dist/CPPLearner-<版本>-windows-x64.zip   （由 make_release.py 生成）
+    dist/BCL/BCL.exe
+    dist/BCL-<版本>-windows-x64.zip   （由 make_release.py 生成）
 
 注意：QtWebEngine 体积很大（约 150MB），但洛谷登录必须用它，
 所以只能一起打进去。想去掉的话功能会残废。
@@ -38,11 +38,6 @@ datas = []
 res_dir = ROOT / "app" / "resources"
 if res_dir.exists() and any(res_dir.iterdir()):
     datas.append((str(res_dir), "app/resources"))
-
-# 油猴脚本要跟着走，设置页的「保存脚本文件」靠它
-us_dir = ROOT / "userscript"
-if us_dir.exists() and any(us_dir.iterdir()):
-    datas.append((str(us_dir), "userscript"))
 
 # 隐藏导入：PySide6 有些模块是运行时才 import 的，PyInstaller 静态扫不到
 hiddenimports = [
@@ -94,7 +89,7 @@ exe = EXE(  # noqa: F821
     a.scripts,
     [],
     exclude_binaries=True,
-    name="CPPLearner",
+    name="BCL",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -117,7 +112,7 @@ coll = COLLECT(  # noqa: F821
     strip=False,
     upx=False,
     upx_exclude=[],
-    name="CPPLearner",
+    name="BCL",
 )
 
 # ---------------------------------------------------------------------------
@@ -154,7 +149,7 @@ _DROP_DIRS = [
 # QML 组件的源码目录。QtWebEngine 要的是 Qt Quick 的运行时 dll，
 # 不是这些 QML 控件定义（那 2500 个文件是给写 QML 界面的人用的）。
 # 留着能省 24MB 和两千多个文件，删掉不影响内嵌浏览器。
-# 删完必须跑一次自检（CPPLearner_SELFTEST=webengine）确认没坏。
+# 删完必须跑一次自检（BCL_SELFTEST=webengine）确认没坏。
 _DROP_QML_SUBDIRS = [
     "PySide6/qml/QtQuick/Controls",
     "PySide6/qml/QtQuick/Controls2",
@@ -196,7 +191,7 @@ _DROP_QML_DLLS = [
     "PySide6/Qt6Graphs.dll",
 ]
 
-_output = Path(DISTPATH) / "CPPLearner" / "_internal"  # noqa: F821
+_output = Path(DISTPATH) / "BCL" / "_internal"  # noqa: F821
 if _output.exists():
     saved = 0
     for rel in _DROP_FILES:

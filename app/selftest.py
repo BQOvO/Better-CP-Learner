@@ -1,6 +1,6 @@
 # Copyright (C) 2026 BQ
 #
-# 本文件是「练题台 · Better CP Learner」的一部分。
+# 本文件是「Better CPP Learner」的一部分。
 #
 # 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
 # 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
@@ -14,8 +14,8 @@
 """打包后自检：确认内嵌浏览器真的能起来。
 
 打好的 exe 是 GUI 程序，不方便传参数。所以主程序支持一个环境变量
-CPPLearner_SELFTEST=webengine，设了它就只跑这个自检、把结果写到
-%TEMP%\\cpplearner-selftest.txt 然后退出。
+BCL_SELFTEST=webengine，设了它就只跑这个自检、把结果写到
+%TEMP%\\bcl-selftest.txt 然后退出。
 
 这样打包完跑一次 exe 就能确认：
   - QtWebEngine 组件齐不齐
@@ -29,11 +29,11 @@ import os
 import sys
 from pathlib import Path
 
-SELFTEST_ENV = "CPPLearner_SELFTEST"
+SELFTEST_ENV = "BCL_SELFTEST"
 
 
 def selftest_path() -> Path:
-    return Path(os.environ.get("TEMP", ".")) / "cpplearner-selftest.txt"
+    return Path(os.environ.get("TEMP", ".")) / "bcl-selftest.txt"
 
 
 def selftest_requested() -> str:

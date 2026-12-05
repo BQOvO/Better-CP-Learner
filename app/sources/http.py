@@ -1,6 +1,6 @@
 # Copyright (C) 2026 BQ
 #
-# 本文件是「练题台 · Better CP Learner」的一部分。
+# 本文件是「Better CPP Learner」的一部分。
 #
 # 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
 # 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
@@ -31,12 +31,24 @@ MAX_RETRY = 3
 
 
 def make_session(extra_headers: Optional[dict[str, str]] = None) -> requests.Session:
+    """造一个会话。
+
+    连接池压到很小：默认的 HTTPAdapter 会留 10 个连接、每个还缓存
+    响应头，高频轮询时这些都是白占。我们一次只有一个请求在飞，
+    池子给 2 就够。
+    """
+    from requests.adapters import HTTPAdapter
+
     s = requests.Session()
     s.headers.update({
         "User-Agent": UA,
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         "Accept": "text/html,application/xhtml+xml,application/json,*/*;q=0.8",
     })
+    # 小连接池，别攒一堆空闲连接
+    adapter = HTTPAdapter(pool_connections=2, pool_maxsize=4, max_retries=0)
+    s.mount("https://", adapter)
+    s.mount("http://", adapter)
     if extra_headers:
         s.headers.update(extra_headers)
     return s

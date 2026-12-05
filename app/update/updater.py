@@ -1,6 +1,6 @@
 # Copyright (C) 2026 BQ
 #
-# 本文件是「练题台 · Better CP Learner」的一部分。
+# 本文件是「Better CPP Learner」的一部分。
 #
 # 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
 # 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
@@ -296,7 +296,7 @@ def _detached_flags() -> int:
 
 
 _APPLY_SCRIPT = '''\
-"""练题台自动更新 · 安装脚本（主程序退出后执行）。
+"""Better CPP Learner自动更新 · 安装脚本（主程序退出后执行）。
 
 两种包：
   - setup.exe：跑静默安装，让 Inno Setup 干活；

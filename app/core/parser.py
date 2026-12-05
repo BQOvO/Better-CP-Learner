@@ -1,6 +1,6 @@
 # Copyright (C) 2026 BQ
 #
-# 本文件是「练题台 · Better CP Learner」的一部分。
+# 本文件是「Better CPP Learner」的一部分。
 #
 # 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
 # 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
@@ -13,12 +13,21 @@
 # 如果没有，见 <https://www.gnu.org/licenses/>。
 """粘贴文本里的题目识别。
 
-用户在批量添加框里可能粘：
-  P1328 P1055
-  https://www.luogu.com.cn/problem/P1035
-  https://www.luogu.com.cn/training/102
-  1921C 1850F
-  洛谷 P1000 等
+**支持的写法**（大小写都行，混着粘也行）：
+
+洛谷：
+    P1328  P1055  B2001
+    https://www.luogu.com.cn/problem/P1035
+    https://www.luogu.com.cn/training/102      ← 题单链接
+
+Codeforces：
+    1921C  1850F2          ← 比赛号 + 题目字母，最常用
+    1921/C                 ← CF 官方页面路径的写法
+    https://codeforces.com/problemset/problem/1921/C
+    https://codeforces.com/contest/1921/problem/C
+
+注意 CF1921C 这种写法会被当成**洛谷的搬运题**（洛谷上确实有 CF 题，
+题号就长这样），不是 CF 原生题。想加 CF 原生题就用 1921C。
 """
 
 from __future__ import annotations
@@ -32,8 +41,9 @@ _LUOGU_ID = re.compile(
     r"CF\d{1,5}[A-Z]\d?|AT_[a-zA-Z0-9_]+|UVA\d+|SP\d{3,6})\b",
     re.IGNORECASE,
 )
-# CF 题号：1921C / 1850 F2
-_CF_ID = re.compile(r"\b(\d{2,5})([A-Z]\d?)\b")
+# CF 题号：1921C / 1850F2 / 1921/C
+# 后面那种斜杠写法是 CF 官方页面路径，很多人直接抄下来
+_CF_ID = re.compile(r"\b(\d{2,5})\s*/?\s*([A-Z]\d?)\b", re.IGNORECASE)
 # 洛谷题目链接
 _LUOGU_PROBLEM_URL = re.compile(
     r"luogu\.com\.cn/problem/([A-Za-z]+\d+[A-Za-z0-9_]*)", re.IGNORECASE

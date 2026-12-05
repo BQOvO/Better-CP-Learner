@@ -1,6 +1,6 @@
 # Copyright (C) 2026 BQ
 #
-# 本文件是「练题台 · Better CP Learner」的一部分。
+# 本文件是「Better CPP Learner」的一部分。
 #
 # 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
 # 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
@@ -14,10 +14,10 @@
 """构建与发布脚本。
 
 用法：
-    py scripts/build.py              # 只打包，产出 dist/CPPLearner/
+    py scripts/build.py              # 只打包，产出 dist/BCL/
     py scripts/build.py --release    # 打包并压成 zip，可直接传 GitHub Release
 
-不管哪种模式，最后都会顺手把一份拷到 E:\\CPPLearner-BQ。
+不管哪种模式，最后都会顺手把一份拷到 E:\\BCL-BQ。
 """
 
 from __future__ import annotations
@@ -34,8 +34,8 @@ from typing import Optional
 
 ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist"
-APP_DIR = DIST / "CPPLearner"
-DEPLOY_DIR = Path(r"E:\CPPLearner-BQ")
+APP_DIR = DIST / "BCL"
+DEPLOY_DIR = Path(r"E:\BCL-BQ")
 
 
 def read_version() -> str:
@@ -53,7 +53,7 @@ def run(cmd: list[str], cwd: Path = ROOT) -> int:
 
 
 def clean() -> None:
-    for d in (DIST, ROOT / "build" / "CPPLearner"):
+    for d in (DIST, ROOT / "build" / "BCL"):
         if d.exists():
             print(f"清理 {d}")
             shutil.rmtree(d, ignore_errors=True)
@@ -76,7 +76,7 @@ def build(fast: bool = False) -> bool:
     if code != 0:
         print(f"\n打包失败，退出码 {code}")
         return False
-    exe = APP_DIR / "CPPLearner.exe"
+    exe = APP_DIR / "BCL.exe"
     if not exe.exists():
         print(f"\n没找到 exe：{exe}")
         return False
@@ -124,7 +124,7 @@ def make_installer(version: str) -> Optional[Path]:
         print(f"安装包编译失败，退出码 {code}")
         return None
 
-    out = DIST / f"CPPLearner-{version}-windows-x64-setup.exe"
+    out = DIST / f"BCL-{version}-windows-x64-setup.exe"
     if not out.is_file():
         print(f"没生成 {out.name}")
         return None
@@ -137,7 +137,7 @@ def make_zip(version: str, keep: bool = False) -> Optional[Path]:
 
     现在主推 setup.exe，zip 只在 Inno Setup 没装时才生成。
     """
-    out = DIST / f"CPPLearner-{version}-windows-x64.zip"
+    out = DIST / f"BCL-{version}-windows-x64.zip"
     if out.exists():
         out.unlink()
     print(f"压缩到 {out.name} …")
@@ -150,7 +150,7 @@ def make_zip(version: str, keep: bool = False) -> Optional[Path]:
 
 
 def deploy(target: Path = DEPLOY_DIR) -> bool:
-    """拷一份到 E:\\CPPLearner-BQ。"""
+    """拷一份到 E:\\BCL-BQ。"""
     print(f"\n部署到 {target} …")
     try:
         target.mkdir(parents=True, exist_ok=True)
@@ -182,15 +182,15 @@ def make_launcher(target: Path = DEPLOY_DIR) -> None:
     """在部署目录放一个说明文件和一个快捷方式说明。"""
     readme = target / "说明.txt"
     readme.write_text(
-        "练题台 · Better CP Learner\n"
+        "Better CPP Learner\n"
         "========================\n\n"
-        "双击 CPPLearner.exe 打开。\n\n"
+        "双击 BCL.exe 打开。\n\n"
         "第一次用：\n"
         "  1. 打开「设置」页\n"
         "  2. 填 Codeforces 用户名（不用登录）\n"
         "  3. 点「登录洛谷」，在弹出来的窗口里正常登录\n"
         "  4. 回到主界面点右上角「同步数据」\n\n"
-        "数据存在 C:\\Users\\<你的用户名>\\AppData\\Local\\Better CP Learner\\ 下面，\n"
+        "数据存在 C:\\Users\\<你的用户名>\\AppData\\Local\\Better CPP Learner\\ 下面，\n"
         "重装程序不会丢。想备份就复制那个文件夹。\n\n"
         "更新：设置页有「检查更新」，会从 GitHub 拉最新版。\n",
         encoding="utf-8",
@@ -198,17 +198,17 @@ def make_launcher(target: Path = DEPLOY_DIR) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="打包练题台")
+    ap = argparse.ArgumentParser(description="打包Better CPP Learner")
     ap.add_argument("--release", action="store_true", help="压成可发布的 zip")
     ap.add_argument("--fast", action="store_true", help="不清缓存，快一点")
-    ap.add_argument("--no-deploy", action="store_true", help="不拷到 E:\\CPPLearner-BQ")
+    ap.add_argument("--no-deploy", action="store_true", help="不拷到 E:\\BCL-BQ")
     ap.add_argument("--no-deps", action="store_true", help="不装依赖")
     ap.add_argument("--with-zip", action="store_true",
                     help="出了安装包之外，再压一份 zip")
     args = ap.parse_args()
 
     version = read_version()
-    print(f"练题台 {version}")
+    print(f"Better CPP Learner {version}")
     t0 = time.time()
 
     if not args.no_deps:

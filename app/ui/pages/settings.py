@@ -1,6 +1,6 @@
 # Copyright (C) 2026 BQ
 #
-# 本文件是「练题台 · Better CP Learner」的一部分。
+# 本文件是「Better CPP Learner」的一部分。
 #
 # 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
 # 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import Qt, Signal
@@ -33,7 +34,7 @@ from PySide6.QtWidgets import (
 
 from app import config as cfg
 from app.ui.state import AppState
-from app.ui.theme import P
+from app.ui.theme import CONTROL, RADIUS, SIZE, SPACE, P
 from app.ui.widgets.layoututil import clear_layout
 
 
@@ -46,7 +47,7 @@ class SettingCard(QFrame):
         self.setObjectName("settingCard")
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 16, 20, 18)
+        lay.setContentsMargins(SPACE.XXL, SPACE.XL, SPACE.XXL, SPACE.XL)
         lay.setSpacing(0)
 
         head = QLabel(title)
@@ -57,17 +58,23 @@ class SettingCard(QFrame):
             d = QLabel(desc)
             d.setWordWrap(True)
             d.setProperty("cls", "carddesc")
-            lay.addSpacing(4)
+            lay.addSpacing(SPACE.XS)
             lay.addWidget(d)
 
-        lay.addSpacing(14)
+        lay.addSpacing(SPACE.LG)
         self.body = QVBoxLayout()
-        self.body.setSpacing(10)
+        # 行与行之间留够。太密的话有说明文字的行会看着糊成一团。
+        self.body.setSpacing(SPACE.MD)
         lay.addLayout(self.body)
 
 
 class SettingRow(QWidget):
-    """一行：左边标题和说明，右边控件。"""
+    """一行：左边标题和说明，右边控件。
+
+    上下要留内边距。以前是 (0,0,0,0)，行与行只有 body 的 10px 间距，
+    结果「界面缩放 / 改完立刻生效…」这类带说明的行，看着就挤在一起，
+    像所有字糊成一坨。给了 6px 之后每一行自己有个喘气的地方。
+    """
 
     def __init__(self, title: str, desc: str = "",
                  parent: Optional[QWidget] = None) -> None:
@@ -75,27 +82,29 @@ class SettingRow(QWidget):
         self.setStyleSheet("background: transparent;")
 
         h = QHBoxLayout(self)
-        h.setContentsMargins(0, 0, 0, 0)
-        h.setSpacing(14)
+        h.setContentsMargins(0, SPACE.SM, 0, SPACE.SM)
+        h.setSpacing(SPACE.XL)
 
         left = QVBoxLayout()
-        left.setSpacing(3)
+        left.setSpacing(SPACE.XS)
         t = QLabel(title)
         t.setStyleSheet(
-            f"color:{P.txt}; font-size:12.5px; background:transparent;"
+            f"color:{P.txt}; font-size:{SIZE.CAPTION}px;"
+            f"background:transparent;"
         )
         left.addWidget(t)
         if desc:
             d = QLabel(desc)
             d.setWordWrap(True)
             d.setStyleSheet(
-                f"color:{P.dim2}; font-size:10.5px; background:transparent;"
+                f"color:{P.dim2}; font-size:{SIZE.MICRO}px;"
+                f"background:transparent;"
             )
             left.addWidget(d)
         h.addLayout(left, 1)
 
         self.right = QHBoxLayout()
-        self.right.setSpacing(8)
+        self.right.setSpacing(SPACE.MD)
         h.addLayout(self.right)
 
 
@@ -126,12 +135,13 @@ class SettingsPage(QWidget):
         self.lay.addWidget(self._build_appearance())
         self.lay.addWidget(self._build_account())
         self.lay.addWidget(self._build_luogu())
-        self.lay.addWidget(self._build_bridge())
+        self.lay.addWidget(self._build_pack())
         self.lay.addWidget(self._build_sync())
         self.lay.addWidget(self._build_update())
         self.lay.addWidget(self._build_data())
         self.lay.addWidget(self._build_antivirus())
         self.lay.addStretch(1)
+
 
     # -- 外观 ------------------------------------------------------------
 
@@ -141,14 +151,17 @@ class SettingsPage(QWidget):
         )
 
         self.theme_combo = QComboBox()
-        self.theme_combo.addItem("浅色", "light")
-        self.theme_combo.addItem("深色", "dark")
+        for name, key in (("浅色", "light"), ("深色", "dark"),
+                          ("蓝色大肥鱼", "whale"),
+                          ("蓝色大肥鱼·深", "whale_dark")):
+            self.theme_combo.addItem(name, key)
         cur = self.state.store.get_setting("theme", "light")
-        self.theme_combo.setCurrentIndex(0 if cur == "light" else 1)
+        self.theme_combo.setCurrentIndex(
+            max(0, self.theme_combo.findData(cur)))
         self.theme_combo.currentIndexChanged.connect(self._on_theme)
-        self.theme_combo.setFixedWidth(120)
+        self.theme_combo.setFixedWidth(150)
 
-        row = SettingRow("主题", "整体配色")
+        row = SettingRow("主题", "「蓝色大肥鱼」是照着表情包配的色")
         row.right.addWidget(self.theme_combo)
         card.body.addWidget(row)
 
@@ -242,102 +255,231 @@ class SettingsPage(QWidget):
     # -- 洛谷 ------------------------------------------------------------
 
     def _build_luogu(self) -> SettingCard:
-        card = SettingCard("洛谷", "提交记录必须登录才能拿。")
+        """洛谷。核心只有一个粘贴框。
+
+        以前这里是「内嵌浏览器登录 + 手动粘贴 + 验证 + 重登」四套东西叠
+        在一起，光看界面就不知道该点哪个。实际情况是：你的浏览器本来就
+        登着洛谷，把 cookie 复制过来就行。所以这里只留最直接的那条路。
+        """
+        card = SettingCard(
+            "洛谷",
+            "提交记录必须登录才能拿。在你平常用的浏览器里打开洛谷"
+            "（确保是登录状态），把 cookie 复制过来就行——"
+            "程序自己认，不用管复制的是哪一段。",
+        )
 
         # 状态行
         self.luogu_status = QLabel("")
         self.luogu_status.setWordWrap(True)
-        self.luogu_status.setStyleSheet("font-size:12px; background:transparent;")
+        self.luogu_status.setStyleSheet(
+            f"font-size:{SIZE.CAPTION}px; background:transparent;")
         card.body.addWidget(self.luogu_status)
 
-        # 操作按钮单独一行，不会被右边的输入框挤成一条缝
+        # 主操作：粘贴框
+        paste_label = QLabel("把 cookie 粘到这里")
+        paste_label.setStyleSheet(
+            f"color:{P.dim2}; font-size:{SIZE.MICRO}px;"
+            f"background:transparent;")
+        card.body.addWidget(paste_label)
+
+        paste_row = QWidget()
+        paste_row.setStyleSheet("background: transparent;")
+        ph = QHBoxLayout(paste_row)
+        ph.setContentsMargins(0, 0, 0, 0)
+        ph.setSpacing(SPACE.MD)
+
+        self.cookie_input = QLineEdit()
+        self.cookie_input.setPlaceholderText(
+            "__client_id=xxxx; _uid=123456        （整段粘也行）")
+        self.cookie_input.setMinimumHeight(CONTROL.LG)
+        self.cookie_input.returnPressed.connect(self._apply_cookie)
+        ph.addWidget(self.cookie_input, 1)
+
+        self.btn_apply_cookie = QPushButton("保存并验证")
+        self.btn_apply_cookie.setObjectName("primary")
+        self.btn_apply_cookie.setMinimumHeight(CONTROL.LG)
+        self.btn_apply_cookie.setStyleSheet(
+            f"QPushButton {{ background:{P.accent_solid};"
+            f" color:#ffffff; border:1px solid {P.accent_solid};"
+            f" border-radius:{RADIUS.SM}px; padding:0 14px; }}"
+            f"QPushButton:hover {{ background:{P.accent_solid_hover};"
+            f" border-color:{P.accent_solid_hover}; }}")
+        self.btn_apply_cookie.clicked.connect(self._apply_cookie)
+        ph.addWidget(self.btn_apply_cookie)
+        card.body.addWidget(paste_row)
+
+        # 粘贴结果 / 提示
+        self.cookie_hint = QLabel("")
+        self.cookie_hint.setWordWrap(True)
+        self.cookie_hint.setStyleSheet(
+            f"color:{P.dim2}; font-size:{SIZE.MICRO}px;"
+            f"background:transparent;")
+        card.body.addWidget(self.cookie_hint)
+
+        # 怎么拿 cookie —— 折叠起来，需要才看
+        self.btn_howto_cookie = QPushButton("怎么拿到这段 cookie？")
+        self.btn_howto_cookie.setFlat(True)
+        self.btn_howto_cookie.setCursor(Qt.PointingHandCursor)
+        self.btn_howto_cookie.setStyleSheet(
+            f"QPushButton {{ border:none; background:transparent;"
+            f"color:{P.accent}; font-size:{SIZE.MICRO}px;"
+            f"text-align:left; padding:0; }}")
+        self.btn_howto_cookie.clicked.connect(self._show_cookie_howto)
+        card.body.addWidget(self.btn_howto_cookie)
+
+        # 次要操作：验证 / 清除
         ops = QWidget()
         ops.setStyleSheet("background: transparent;")
         oh = QHBoxLayout(ops)
-        oh.setContentsMargins(0, 6, 0, 0)
-        oh.setSpacing(9)
-
-        self.btn_luogu_login = QPushButton("登录 / 重新登录")
-        self.btn_luogu_login.setObjectName("primary")
-        self.btn_luogu_login.clicked.connect(self._login_luogu)
-        oh.addWidget(self.btn_luogu_login)
+        oh.setContentsMargins(0, SPACE.SM, 0, 0)
+        oh.setSpacing(SPACE.MD)
 
         self.btn_luogu_verify = QPushButton("验证一下")
-        self.btn_luogu_verify.setToolTip("真的去洛谷试一次，确认凭据还有效")
+        self.btn_luogu_verify.setToolTip("去洛谷试一次，确认还能用")
         self.btn_luogu_verify.clicked.connect(self._verify_luogu)
         oh.addWidget(self.btn_luogu_verify)
 
-        self.btn_luogu_logout = QPushButton("清除凭据")
+        self.btn_luogu_logout = QPushButton("清除")
         self.btn_luogu_logout.setToolTip("把存着的登录信息删掉")
         self.btn_luogu_logout.clicked.connect(self._logout_luogu)
         oh.addWidget(self.btn_luogu_logout)
 
+        # 内嵌浏览器留着，但收进「其他方式」里
+        self.btn_luogu_login = QPushButton("用内嵌浏览器登录")
+        self.btn_luogu_login.setToolTip("没有浏览器可用时的后路")
+        self.btn_luogu_login.clicked.connect(self._login_luogu)
+        oh.addWidget(self.btn_luogu_login)
+
         oh.addStretch(1)
         card.body.addWidget(ops)
 
-        # UID（一般不用手填）
-        uid_row = SettingRow("洛谷 UID", "登录成功后自动填，也可以手动填")
-        self.luogu_uid = QLineEdit()
-        self.luogu_uid.setPlaceholderText("数字，比如 123456")
-        self.luogu_uid.setText(self.state.luogu_uid)
-        self.luogu_uid.setFixedWidth(180)
-        uid_row.right.addWidget(self.luogu_uid)
-
-        btn_uid = QPushButton("保存")
-        btn_uid.clicked.connect(self._save_luogu_uid)
-        uid_row.right.addWidget(btn_uid)
-        card.body.addWidget(uid_row)
-
-        # 手动粘 cookie（兜底）
-        self.manual_box = QWidget()
-        self.manual_box.setStyleSheet("background: transparent;")
-        mv = QVBoxLayout(self.manual_box)
-        mv.setContentsMargins(0, 10, 0, 0)
-        mv.setSpacing(8)
-
-        tip = QLabel(
-            "内嵌浏览器起不来时的后路：在浏览器里登录洛谷，按 F12 → "
-            "Application → Cookies，把 __client_id 和 _uid 抄过来"
-        )
-        tip.setWordWrap(True)
-        tip.setStyleSheet(
-            f"color:{P.dim2}; font-size:10.5px; background:transparent;")
-        mv.addWidget(tip)
-
-        row2 = QWidget()
-        row2.setStyleSheet("background: transparent;")
-        h2 = QHBoxLayout(row2)
-        h2.setContentsMargins(0, 0, 0, 0)
-        h2.setSpacing(9)
-
+        # 隐藏的旧控件：其他地方还在引用它们的值，保留但不显示
         self.client_id = QLineEdit()
-        self.client_id.setPlaceholderText("__client_id")
         self.client_id.setText(self.state.luogu_client_id)
-        h2.addWidget(self.client_id, 1)
+        self.client_id.setVisible(False)
+        card.body.addWidget(self.client_id)
 
         self.uid_cookie = QLineEdit()
-        self.uid_cookie.setPlaceholderText("_uid（登录后是数字，游客是 0）")
         self.uid_cookie.setText(self.state.luogu_stored_uid)
-        h2.addWidget(self.uid_cookie, 1)
+        self.uid_cookie.setVisible(False)
+        card.body.addWidget(self.uid_cookie)
 
         self.c3vk = QLineEdit()
-        self.c3vk.setPlaceholderText("C3VK（可以不填）")
         self.c3vk.setText(self.state.luogu_c3vk)
-        h2.addWidget(self.c3vk, 1)
+        self.c3vk.setVisible(False)
+        card.body.addWidget(self.c3vk)
 
-        btn_save = QPushButton("保存")
-        btn_save.clicked.connect(self._save_luogu_manual)
-        h2.addWidget(btn_save)
-        mv.addWidget(row2)
-        card.body.addWidget(self.manual_box)
+        self.luogu_uid = QLineEdit()
+        self.luogu_uid.setText(self.state.luogu_uid)
+        self.luogu_uid.setVisible(False)
+        card.body.addWidget(self.luogu_uid)
 
         self._refresh_luogu_status()
         return card
+
+    def _show_cookie_howto(self) -> None:
+        QMessageBox.information(
+            self, "怎么拿 cookie",
+            "推荐这条，一步到位：\n\n"
+            "1. Edge 打开 www.luogu.com.cn，确认右上角是你的用户名\n"
+            "2. 按 F12\n"
+            "3. 切到「网络 / Network」，按 F5 刷新一次\n"
+            "4. 点第一条请求，右边找「请求标头」里的 Cookie 那一行\n"
+            "5. 右键 → 复制值，整行复制\n"
+            "6. 立刻切回Better CPP Learner粘上，点「保存并验证」\n\n"
+            "粘什么都行，程序自己挑：\n"
+            "    __client_id=xxx; _uid=2067237; C3VK=xxx\n"
+            "    只粘 __client_id 也行\n\n"
+            "⚠ 一定要**立刻**粘。洛谷的 __client_id 会轮换，"
+            "你复制完在那儿放几分钟，或者在浏览器里又刷新了几次页面，"
+            "那份就作废了。这是「明明登录着却验不过」最常见的原因。\n\n"
+            "别用控制台 document.cookie —— __client_id 是 httponly，"
+            "JS 读不到它。"
+        )
+
+    def _apply_cookie(self) -> None:
+        """解析粘贴内容，存下来并验证。"""
+        from app.core.cookies import describe, extract_luogu
+
+        raw = self.cookie_input.text().strip()
+        if not raw:
+            self.cookie_hint.setText("还没粘东西")
+            self.cookie_hint.setStyleSheet(
+                f"color:{P.warn}; font-size:{SIZE.MICRO}px;")
+            return
+
+        cookies, msg = extract_luogu(raw)
+        if not cookies:
+            self.cookie_hint.setText(msg or "没认出 cookie")
+            self.cookie_hint.setStyleSheet(
+                f"color:{P.bad}; font-size:{SIZE.MICRO}px;")
+            return
+
+        # 认出来了，先存
+        self.state.luogu_client_id = cookies.get("__client_id", "")
+        self.state.luogu_c3vk = cookies.get("C3VK", "")
+        self.state.luogu_stored_uid = cookies.get("_uid", "")
+        self.state.clear_luogu_verified()
+
+        self.client_id.setText(self.state.luogu_client_id)
+        self.c3vk.setText(self.state.luogu_c3vk)
+        self.uid_cookie.setText(self.state.luogu_stored_uid)
+
+        # 游客票直接拦下，别白跑一趟验证
+        if self.state.luogu_stored_uid == "0":
+            self.cookie_hint.setText(
+                "认出来了，但这是游客凭据（_uid=0），拿不到提交记录。"
+                "先在浏览器里登录，再复制一次。")
+            self.cookie_hint.setStyleSheet(
+                f"color:{P.warn}; font-size:{SIZE.MICRO}px;")
+            self._refresh_luogu_status()
+            return
+
+        # 真的去验一次
+        self.cookie_hint.setText(
+            f"认出了 {describe(cookies)}，正在验证…")
+        self.cookie_hint.setStyleSheet(
+            f"color:{P.accent}; font-size:{SIZE.MICRO}px;")
+        from PySide6.QtWidgets import QApplication
+
+        QApplication.processEvents()
+
+        ok, vmsg = self.state.verify_luogu()
+        self.luogu_uid.setText(self.state.luogu_uid)
+
+        if ok:
+            self.cookie_hint.setText(f"好了，能用（{vmsg}）。")
+            self.cookie_hint.setStyleSheet(
+                f"color:{P.ok}; font-size:{SIZE.MICRO}px;")
+            self.cookie_input.clear()
+        else:
+            self.cookie_hint.setText(
+                f"{msg}验证没过：{vmsg}。\n"
+                f"如果浏览器里明明是登录状态，八成是复制完放太久了——"
+                f"洛谷的 __client_id 会轮换。重新复制一次，**别停**，"
+                f"直接粘过来。")
+            self.cookie_hint.setStyleSheet(
+                f"color:{P.bad}; font-size:{SIZE.MICRO}px;")
+        self._refresh_luogu_status()
 
     # -- 同步 ------------------------------------------------------------
 
     def _build_sync(self) -> SettingCard:
         card = SettingCard("同步", "控制数据多久拉一次、补题补到多深。")
+
+        # 高频轮询：刷题时最需要的东西。刚 AC 完，界面上马上就能看到。
+        self.fast_check = QCheckBox()
+        self.fast_check.setChecked(
+            self.state.store.get_setting("fast_poll", "1") == "1")
+        self.fast_check.toggled.connect(self._on_fast_poll)
+
+        fast_row = SettingRow(
+            "自动盯着新提交",
+            "每 5 秒看一眼有没有新提交，有就立刻更新。"
+            "只拉最近几十条，空闲时自动放慢到 2 分钟一次",
+        )
+        fast_row.right.addWidget(self.fast_check)
+        card.body.addWidget(fast_row)
 
         self.auto_combo = QComboBox()
         for label, val in [("不自动", "0"), ("15 分钟", "15"),
@@ -446,7 +588,10 @@ class SettingsPage(QWidget):
     def _on_theme(self, index: int) -> None:
         key = self.theme_combo.itemData(index) or "light"
         self.state.store.set_setting("theme", key)
-        self.theme_changed.emit(key)
+        # 走 state 的信号。以前发的是设置页自己的 theme_changed，
+        # 而主窗口连的是 state.theme_changed——两个信号从没接上，
+        # 所以点了主题要重启才生效。
+        self.state.theme_changed.emit(key)
 
     def _on_scale(self, index: int) -> None:
         val = self.scale_combo.itemData(index) or "1.0"
@@ -499,53 +644,38 @@ class SettingsPage(QWidget):
         has = bool(self.state.luogu_client_id)
         st = self.state.luogu_verify_state
 
-        if not has:
-            self.luogu_status.setText(
-                f'<span style="color:{P.dim2};">○ 还没登录洛谷</span><br>'
-                f'<span style="color:{P.dim2}; font-size:10.5px;">'
-                f'不登录也能看题单和比赛，但拿不到你的提交记录</span>'
-            )
-            self.btn_luogu_login.setText("登录洛谷")
-            self.btn_luogu_verify.setEnabled(False)
-            self.btn_luogu_logout.setEnabled(False)
-            return
-
-        if st == "ok":
+        if has and st == "ok":
             uid = self.state.luogu_uid or "未知"
             self.luogu_status.setText(
-                f'<span style="color:{P.ok}; font-weight:600;">● 已登录</span>'
-                f'　UID {uid}<br>'
-                f'<span style="color:{P.dim2}; font-size:10.5px;">'
-                f'上次验证是通过的。同步时提示失效的话，点「登录 / 重新登录」再来一次</span>'
+                f'<span style="color:{P.ok}; font-weight:600;">'
+                f'● 已连上洛谷</span>　UID {uid}'
             )
-        elif self.state.luogu_is_guest:
-            # 存下来的 _uid 是 0：这是洛谷发给没登录的人的游客票，
-            # 长得跟真凭据一模一样，但它什么也拿不到
+        elif has and self.state.luogu_is_guest:
             self.luogu_status.setText(
                 f'<span style="color:{P.warn}; font-weight:600;">'
-                f'⚠ 存的是游客凭据</span><br>'
-                f'<span style="color:{P.warn}; font-size:10.5px;">'
-                f'洛谷给没登录的访客也会发一份凭据，但它拿不到任何数据。'
-                f'点下面的「登录 / 重新登录」真登一次</span>'
+                f'⚠ 存的是游客凭据</span>　'
+                f'洛谷给没登录的人也发一份，但它拿不到数据'
             )
-        elif st == "unknown":
+        elif has and st == "unknown":
             self.luogu_status.setText(
                 f'<span style="color:{P.accent}; font-weight:600;">'
-                f'● 存了凭据，还没验过</span><br>'
-                f'<span style="color:{P.dim2}; font-size:10.5px;">'
-                f'点「验证一下」确认它还能用。洛谷的登录态有期限，放久了会失效</span>'
+                f'● 有凭据，还没验过</span>　点「验证一下」'
+            )
+        elif has:
+            self.luogu_status.setText(
+                f'<span style="color:{P.warn}; font-weight:600;">'
+                f'⚠ 凭据失效了</span>　重新粘一次 cookie 就行'
             )
         else:
             self.luogu_status.setText(
-                f'<span style="color:{P.warn}; font-weight:600;">'
-                f'⚠ 凭据已失效</span><br>'
-                f'<span style="color:{P.warn}; font-size:10.5px;">'
-                f'存过登录信息，但洛谷那边不认了。点下面的「登录 / 重新登录」再登一次</span>'
+                f'<span style="color:{P.dim2};">○ 还没连洛谷</span>　'
+                f'不连也能看题单和比赛，但拿不到提交记录'
             )
 
-        self.btn_luogu_login.setText("登录 / 重新登录")
-        self.btn_luogu_verify.setEnabled(True)
-        self.btn_luogu_logout.setEnabled(True)
+        self.btn_luogu_verify.setEnabled(has)
+        self.btn_luogu_logout.setEnabled(has)
+        # 内嵌浏览器永远可以点（那是后路）
+        self.btn_luogu_login.setVisible(not has)
 
     def _login_luogu(self) -> None:
         from app.ui.pages.login_dialog import LuoguLoginDialog
@@ -608,11 +738,15 @@ class SettingsPage(QWidget):
         self.state.clear_luogu_verified()
         self.client_id.clear()
         self.c3vk.clear()
+        self.uid_cookie.clear()
+        self.cookie_hint.setText("")
         self._refresh_luogu_status()
 
     def _verify_luogu(self) -> None:
         """真的去洛谷试一次。"""
-        self.luogu_status.setText("正在验证…")
+        self.cookie_hint.setText("正在验证…")
+        self.cookie_hint.setStyleSheet(
+            f"color:{P.accent}; font-size:{SIZE.MICRO}px;")
         from PySide6.QtWidgets import QApplication
 
         QApplication.processEvents()
@@ -620,45 +754,16 @@ class SettingsPage(QWidget):
         ok, msg = self.state.verify_luogu()
         self.luogu_uid.setText(self.state.luogu_uid)
         self._refresh_luogu_status()
+
         if ok:
-            QMessageBox.information(
-                self, "验证通过", f"洛谷登录态有效：{msg}"
-            )
+            self.cookie_hint.setText(f"能用（{msg}）。")
+            self.cookie_hint.setStyleSheet(
+                f"color:{P.ok}; font-size:{SIZE.MICRO}px;")
         else:
-            QMessageBox.warning(
-                self, "验证没通过",
-                f"{msg}\n\n可能是 cookie 过期了，点「登录 / 重新登录」再登一次。"
-            )
-
-    def _save_luogu_manual(self) -> None:
-        cid = self.client_id.text().strip()
-        uid_cookie = self.uid_cookie.text().strip()
-        if cid and uid_cookie == "0":
-            QMessageBox.warning(
-                self, "这是游客凭据",
-                "你复制过来的 _uid 是 0，说明那份 cookie 是没登录时洛谷发的，"
-                "拿不到任何提交记录。\n\n"
-                "先在浏览器里登录洛谷，再重新复制一次。"
-            )
-            return
-
-        self.state.luogu_client_id = cid
-        self.state.luogu_c3vk = self.c3vk.text().strip()
-        self.state.luogu_stored_uid = uid_cookie
-        # 换了凭据就回到「没验过」，别让上一次的结论继续挂着
-        self.state.clear_luogu_verified()
-        self._refresh_luogu_status()
-        QMessageBox.information(
-            self, "存好了",
-            "洛谷凭据已保存。点「验证一下」确认能不能用。"
-        )
-
-    def _save_luogu_uid(self) -> None:
-        self.state.luogu_uid = self.luogu_uid.text().strip()
-        QMessageBox.information(
-            self, "存好了",
-            f"洛谷 UID 存成 {self.state.luogu_uid or '（空）'}"
-        )
+            self.cookie_hint.setText(
+                f"没过：{msg}。重新粘一次 cookie 试试。")
+            self.cookie_hint.setStyleSheet(
+                f"color:{P.bad}; font-size:{SIZE.MICRO}px;")
 
     # -- 同步回调 --------------------------------------------------------
 
@@ -666,6 +771,17 @@ class SettingsPage(QWidget):
         val = self.auto_combo.itemData(index) or "30"
         self.state.store.set_setting("auto_sync_minutes", val)
         self.state.auto_sync_changed.emit()
+
+    def _on_fast_poll(self, on: bool) -> None:
+        """开关「自动盯着新提交」。"""
+        self.state.store.set_setting("fast_poll", "1" if on else "0")
+        poller = getattr(self.state, "poller", None)
+        if poller is None:
+            return
+        poller.set_enabled(on)
+        if on:
+            self.state.notify_toast(
+                f"开始盯着新提交，每 {poller.interval()} 秒一次", "ok")
 
     def _on_fill_limit(self, index: int) -> None:
         val = self.fill_combo.itemData(index) or "300"
@@ -850,196 +966,144 @@ class SettingsPage(QWidget):
             f"许可：AGPL-3.0",
         )
 
-    # -- 浏览器推送 ------------------------------------------------------
 
-    def _build_bridge(self) -> SettingCard:
+    # -- 题包 ------------------------------------------------------------
+
+    def _build_pack(self) -> SettingCard:
         card = SettingCard(
-            "浏览器推送",
-            "在自己平常用的浏览器里做题，装一个脚本，AC 了自动推给练题台。"
-            "这条路不用登录、不用内嵌浏览器，也不用等同步。",
+            "题目包",
+            "把进度打包带走，或者接别人的包。纯 JSON，人能看能改，也能进 Git。",
         )
 
-        self.bridge_status = QLabel("")
-        self.bridge_status.setWordWrap(True)
-        self.bridge_status.setStyleSheet(
-            "font-size:12px; background:transparent;")
-        card.body.addWidget(self.bridge_status)
+        self.pack_status = QLabel("")
+        self.pack_status.setWordWrap(True)
+        self.pack_status.setStyleSheet(
+            f"font-size:{SIZE.CAPTION}px; background:transparent;")
+        self._refresh_pack()
+        card.body.addWidget(self.pack_status)
 
-        # 端口 + token 两行，各带复制
-        row = SettingRow(
-            "本机地址",
-            "脚本往这个地址发数据。只监听本机，外面连不进来",
-        )
-        self.bridge_addr = QLineEdit()
-        self.bridge_addr.setReadOnly(True)
-        self.bridge_addr.setFixedWidth(230)
-        row.right.addWidget(self.bridge_addr)
-
-        btn_copy_addr = QPushButton("复制")
-        btn_copy_addr.clicked.connect(
-            lambda: self._copy(self.bridge_addr.text(), "地址"))
-        row.right.addWidget(btn_copy_addr)
-        card.body.addWidget(row)
-
-        tok_row = SettingRow(
-            "Token",
-            "相当于口令。别的网页就算知道端口，没有它也推不进来",
-        )
-        self.bridge_token = QLineEdit()
-        self.bridge_token.setReadOnly(True)
-        self.bridge_token.setEchoMode(QLineEdit.Password)
-        self.bridge_token.setFixedWidth(230)
-        tok_row.right.addWidget(self.bridge_token)
-
-        btn_copy_tok = QPushButton("复制")
-        btn_copy_tok.clicked.connect(
-            lambda: self._copy(self.bridge_token.text(), "Token"))
-        tok_row.right.addWidget(btn_copy_tok)
-
-        btn_new_tok = QPushButton("换一个")
-        btn_new_tok.setToolTip("换完记得去脚本里更新，否则推不进来")
-        btn_new_tok.clicked.connect(self._regen_token)
-        tok_row.right.addWidget(btn_new_tok)
-        card.body.addWidget(tok_row)
-
-        # 开关 + 装脚本
         ops = QWidget()
         ops.setStyleSheet("background: transparent;")
         oh = QHBoxLayout(ops)
-        oh.setContentsMargins(0, 8, 0, 0)
-        oh.setSpacing(9)
+        oh.setContentsMargins(0, SPACE.MD, 0, 0)
+        oh.setSpacing(SPACE.MD)
 
-        self.bridge_check = QCheckBox("开着")
-        self.bridge_check.setChecked(
-            self.state.store.get_setting("bridge_enabled", "1") == "1")
-        self.bridge_check.toggled.connect(self._toggle_bridge)
-        oh.addWidget(self.bridge_check)
+        btn_export = QPushButton("导出全部进度")
+        btn_export.setToolTip(
+            "把题目、进度、复习排期打成一个 .cplpack.json")
+        btn_export.clicked.connect(self._export_pack)
+        oh.addWidget(btn_export)
 
-        btn_script = QPushButton("保存脚本文件")
-        btn_script.setToolTip("存成 .user.js，拖进油猴就能装")
-        btn_script.clicked.connect(self._save_userscript)
-        oh.addWidget(btn_script)
+        btn_import = QPushButton("导入题包")
+        btn_import.setObjectName("primary")
+        btn_import.setToolTip(
+            "接别人的包，或者恢复自己导出的。不会覆盖你已有的进度")
+        btn_import.setStyleSheet(
+            f"QPushButton {{ background:{P.accent_solid};"
+            f" color:#ffffff; border:1px solid {P.accent_solid};"
+            f" border-radius:{RADIUS.SM}px; padding:0 14px;"
+            f" min-height:{CONTROL.MD}px; }}"
+            f"QPushButton:hover {{ background:{P.accent_solid_hover};"
+            f" border-color:{P.accent_solid_hover}; }}")
+        btn_import.clicked.connect(self._import_pack)
+        oh.addWidget(btn_import)
 
-        btn_howto = QPushButton("怎么装")
-        btn_howto.clicked.connect(self._bridge_howto)
-        oh.addWidget(btn_howto)
+        btn_manual = QPushButton("记一题")
+        btn_manual.setToolTip("同步拿不到的题从这里记")
+        btn_manual.clicked.connect(self._open_manual_log)
+        oh.addWidget(btn_manual)
 
         oh.addStretch(1)
         card.body.addWidget(ops)
 
-        self._refresh_bridge()
         return card
 
-    def _refresh_bridge(self) -> None:
-        br = getattr(self.state, "bridge", None)
-        running = bool(br and br.running)
-        port = br.port if running else self.state.store.get_setting(
-            "bridge_port", "23334")
-        token = self.state.store.get_setting("bridge_token", "")
-
-        self.bridge_addr.setText(f"http://127.0.0.1:{port}")
-        self.bridge_token.setText(token)
-
-        if running:
-            self.bridge_status.setText(
+    def _refresh_pack(self) -> None:
+        store = self.state.store
+        n_manual = len(store.list_manual_logs(limit=100000))
+        if n_manual:
+            self.pack_status.setText(
                 f'<span style="color:{P.ok}; font-weight:600;">'
-                f'● 正在接收</span><br>'
+                f'● 有 {n_manual} 条手动记录</span><br>'
                 f'<span style="color:{P.dim2}; font-size:10.5px;">'
-                f'装好脚本之后，在浏览器里做题就会自动推过来</span>'
+                f'这些是同步拿不到的题，导出时会一起带走</span>'
             )
         else:
-            self.bridge_status.setText(
-                f'<span style="color:{P.dim2}; font-weight:600;">'
-                f'○ 没开着</span><br>'
+            self.pack_status.setText(
+                f'<span style="color:{P.dim2};">○ 还没有手动记录</span><br>'
                 f'<span style="color:{P.dim2}; font-size:10.5px;">'
-                f'勾上下面那个「开着」，脚本才能连上来</span>'
+                f'在别处做的题可以点下面的「记一题」补进来</span>'
             )
 
-    def _toggle_bridge(self, on: bool) -> None:
-        self.state.store.set_setting("bridge_enabled", "1" if on else "0")
-        br = getattr(self.state, "bridge", None)
-        if br is None:
-            self._refresh_bridge()
-            return
-        if on:
-            ok, info = br.start()
-            if not ok:
-                QMessageBox.warning(
-                    self, "起不来",
-                    f"本地端口开不了：{info}\n\n"
-                    f"可能是被别的程序占了，或者杀软拦了。"
-                )
-            else:
-                self.state.store.set_setting("bridge_port", str(br.port))
-        else:
-            br.stop()
-        self._refresh_bridge()
-
-    def _regen_token(self) -> None:
-        from app.core.bridge import BridgeServer
-
-        if QMessageBox.question(
-            self, "换一个 Token",
-            "换完之后脚本里的旧 Token 就失效了，得去更新一下。\n\n继续？"
-        ) != QMessageBox.Yes:
-            return
-        tok = BridgeServer.new_token()
-        self.state.store.set_setting("bridge_token", tok)
-        br = getattr(self.state, "bridge", None)
-        if br is not None:
-            br.set_token(tok)
-        self._refresh_bridge()
-        QMessageBox.information(self, "换好了", "去脚本菜单里更新 Token。")
-
-    def _copy(self, text: str, what: str) -> None:
-        from PySide6.QtWidgets import QApplication
-
-        QApplication.clipboard().setText(text)
-        self._toast(f"{what}已复制")
-
-    def _toast(self, msg: str) -> None:
-        self.copied_hint = QLabel(msg)
-        # 简单做法：直接弹个气泡，别引额外控件
-        QMessageBox.information(self, "好了", msg)
-
-    def _save_userscript(self) -> None:
+    def _export_pack(self) -> None:
         from PySide6.QtWidgets import QFileDialog
 
-        src = cfg.resource_path("userscript/cpl-push.user.js")
-        if not src.is_file():
-            src = cfg.app_root() / "userscript" / "cpl-push.user.js"
-        default = str(cfg.data_dir() / "cpl-push.user.js")
+        from app.core.pack import build_pack, write_pack
+
+        default = str(cfg.data_dir() / f"cpl-progress-{cfg.VERSION}")
         path, _ = QFileDialog.getSaveFileName(
-            self, "保存脚本", default, "油猴脚本 (*.user.js)")
+            self, "导出题目包", default, "Better CPP Learner题包 (*.cplpack.json)")
         if not path:
             return
         try:
-            if src.is_file():
-                data = src.read_bytes()
-            else:
-                data = b"// \xe6\x89\xbe\xe4\xb8\x8d\xe5\x88\xb0\xe8\x84\x9a\xe6\x9c\xac"
-            with open(path, "wb") as f:
-                f.write(data)
+            pack = build_pack(self.state.store, name="我的进度",
+                              author=self.state.cf_handle or "")
+            out = write_pack(pack, Path(path))
             QMessageBox.information(
-                self, "存好了",
-                f"存到：\n{path}\n\n"
-                f"拖进 Edge 的扩展页就能装。装之前先在脚本菜单里"
-                f"把地址和 Token 填上。"
+                self, "导出好了",
+                f"存到：\n{out}\n\n"
+                f"题目 {len(pack['problems'])} 道、"
+                f"进度 {len(pack.get('progress', []))} 条、"
+                f"复习 {len(pack.get('reviews', []))} 条。\n\n"
+                f"这是纯文本 JSON，可以直接发给别人，也能进 Git。"
             )
-        except OSError as e:
-            QMessageBox.warning(self, "存不了", str(e))
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "导出失败", str(e))
 
-    def _bridge_howto(self) -> None:
-        port = self.state.store.get_setting("bridge_port", "23334")
-        QMessageBox.information(
-            self, "怎么装",
-            "1. 装 Tampermonkey 或 Violentmonkey 扩展\n"
-            "2. 点上面的「保存脚本文件」，把 .user.js 拖进浏览器\n"
-            "3. 装好后在脚本菜单里点「设置端口 / Token」\n"
-            f"   端口填 {port}，Token 从这里复制\n"
-            f"4. 去洛谷打开一道题，右下角会出现「练题台」小方块\n\n"
-            f"连上了小圆点是绿的，连不上是红的。"
+    def _import_pack(self) -> None:
+        from PySide6.QtWidgets import QFileDialog
+
+        from app.core.pack import PackError, import_pack, read_pack
+
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择题包", str(cfg.data_dir()),
+            "Better CPP Learner题包 (*.cplpack.json *.json)")
+        if not path:
+            return
+        try:
+            pack = read_pack(Path(path))
+        except PackError as e:
+            QMessageBox.warning(self, "这个包读不了", str(e))
+            return
+
+        ans = QMessageBox.question(
+            self, "导入题包",
+            f"包名：{pack.get('name') or '未命名'}\n"
+            f"题目 {len(pack.get('problems') or [])} 道\n\n"
+            f"导入只补缺的，不会覆盖你已有的进度。继续？"
         )
+        if ans != QMessageBox.Yes:
+            return
+
+        try:
+            summary = import_pack(self.state.store, pack)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "导入出错", str(e))
+            return
+
+        self.state.data_changed.emit()
+        self._refresh_pack()
+        body = summary.text()
+        if summary.errors:
+            body += "\n\n有这几条没导进来：\n" + "\n".join(summary.errors[:5])
+        QMessageBox.information(self, "导入完成", body)
+
+    def _open_manual_log(self) -> None:
+        from app.ui.pages.manual_log import ManualLogDialog
+
+        dlg = ManualLogDialog(self.state, self)
+        if dlg.exec():
+            self._refresh_pack()
 
     # -- 刷新 ------------------------------------------------------------
 
@@ -1051,7 +1115,7 @@ class SettingsPage(QWidget):
         self.c3vk.setText(self.state.luogu_c3vk)
         self._refresh_cf_status()
         self._refresh_luogu_status()
-        self._refresh_bridge()
+        self._refresh_pack()
 
     def restyle(self) -> None:
         """换主题后重涂。"""
@@ -1066,7 +1130,7 @@ class SettingsPage(QWidget):
             self.lay.addWidget(self._build_appearance())
             self.lay.addWidget(self._build_account())
             self.lay.addWidget(self._build_luogu())
-            self.lay.addWidget(self._build_bridge())
+            self.lay.addWidget(self._build_pack())
             self.lay.addWidget(self._build_sync())
             self.lay.addWidget(self._build_update())
             self.lay.addWidget(self._build_data())
@@ -1075,6 +1139,7 @@ class SettingsPage(QWidget):
 
             from PySide6.QtCore import QCoreApplication, QEvent
             QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
         except Exception as e:  # noqa: BLE001
             import logging
             logging.getLogger(__name__).warning("restyle failed: %s", e)

@@ -1,6 +1,6 @@
 # Copyright (C) 2026 BQ
 #
-# 本文件是「练题台 · Better CP Learner」的一部分。
+# 本文件是「Better CPP Learner」的一部分。
 #
 # 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
 # 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
@@ -24,11 +24,11 @@ from PySide6.QtWidgets import (
     QGridLayout, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget,
 )
 
-from app.core.timeest import estimate_sessions, streak_days
+from app import config as cfg
 from app.ui.state import AppState
-from app.ui.theme import P
+from app.ui.theme import SIZE, P
 from app.ui.widgets.layoututil import clear_layout
-from app.ui.widgets.charts import BarChart, HeatmapWidget, LineChart
+from app.ui.widgets.charts import HeatmapWidget, LineChart
 from app.ui.widgets.common import Card, HLine, Panel, SectionTitle, make_label
 
 
@@ -65,6 +65,9 @@ class OverviewPage(QWidget):
         heat_panel.body.addWidget(heat_head)
 
         self.heatmap = HeatmapWidget()
+        # 给足高度。默认最小高度只有 63px，7 行格子挤成 7px 高，
+        # 看着像一排虚线。110px 能让格子接近方形。
+        self.heatmap.setMinimumHeight(110)
         heat_panel.body.addWidget(self.heatmap)
 
         legend = QHBoxLayout()
@@ -95,36 +98,27 @@ class OverviewPage(QWidget):
 
         lay.addLayout(row1)
 
-        # 每日投入 + rating
-        row2 = QHBoxLayout()
-        row2.setSpacing(11)
-
-        bar_panel = Panel()
-        bar_panel.body.addWidget(SectionTitle("每日投入", "小时"))
-        self.bars = BarChart()
-        bar_panel.body.addWidget(self.bars)
-        bar_panel.body.addWidget(make_label(
-            "由同一天相邻提交的时间戳推算：间隔 25 分钟内归为一段，单条至少计 3 分钟。",
-            P.dim2, 10,
-        ))
-        row2.addWidget(bar_panel, 1)
-
+        # rating 单独一行。
+        # 原来左边是「每日投入」柱状图，已经删了——那个小时数是按提交
+        # 时间戳推的，休息时间也算在里面，不准也没用。
         rating_panel = Panel()
         self.rating_right = QLabel("")
-        rh = SectionTitle("Codeforces Rating", "1479")
-        rating_panel.body.addWidget(rh)
+        # 标题用富文本，刷完数据后会填上「分数 · 段位」
+        self.rating_title = QLabel("Codeforces Rating")
+        self.rating_title.setTextFormat(Qt.RichText)
+        self.rating_title.setStyleSheet(
+            f"color:{P.dim}; font-size:{SIZE.BODY}px;")
+        rating_panel.body.addWidget(self.rating_title)
         self.rating_chart = LineChart()
         rating_panel.body.addWidget(self.rating_chart)
-        row2.addWidget(rating_panel, 1)
-
-        lay.addLayout(row2)
+        lay.addWidget(rating_panel)
 
         # 弱点 + 最近
         row3 = QHBoxLayout()
         row3.setSpacing(11)
 
         weak_panel = Panel()
-        weak_panel.body.addWidget(SectionTitle("总挂的知识点", "按通过率"))
+        weak_panel.body.addWidget(SectionTitle("总挂的知识点", "按真实 AC 率"))
         self.weak_box = QVBoxLayout()
         self.weak_box.setSpacing(2)
         weak_panel.body.addLayout(self.weak_box)
@@ -145,107 +139,107 @@ class OverviewPage(QWidget):
     # -- 指标卡 ----------------------------------------------------------
 
     def _build_cards(self) -> QHBoxLayout:
+        """四个数字卡，全是「做了多少」这类实实在在的量。
+
+        不放连续天数、累计投入小时——那些是靠提交时间戳推的，既不准
+        （休息时间也在里面），对刷题也没帮助。看一眼知道自己做了多少
+        就够了。
+        """
         row = QHBoxLayout()
         row.setSpacing(11)
-        self.card_today = Card("今天", "0 题", "", P.accent)
-        self.card_week = Card("本周", "0 题", "", P.accent)
-        self.card_streak = Card("连续", "0 天", "", P.ok)
-        self.card_total = Card("累计投入", "0 小时", "推算值", P.warn)
-        for c in (self.card_today, self.card_week,
-                  self.card_streak, self.card_total):
+        self.card_solved = Card("过了", "0 题", "", P.ok)
+        self.card_tried = Card("做过的", "0 题", "", P.accent)
+        self.card_subs = Card("提交总数", "0 次", "", P.accent)
+        self.card_rate = Card("通过率", "0%", "", P.accent)
+        for c in (self.card_solved, self.card_tried,
+                  self.card_subs, self.card_rate):
             row.addWidget(c, 1)
         return row
 
     # -- 刷新 ------------------------------------------------------------
 
     def refresh(self) -> None:
+        from app.core.analysis import local_day
+
         store = self.state.store
         subs = store.get_submissions()
-        timestamps = [s.submitted_at for s in subs]
 
-        # 按天统计
-        day_counts: dict[str, int] = {}
+        # 每天过了几道（去重）。热力图要用，也顺便算「今天」。
+        solved_by_day: dict[str, set[str]] = {}
         for s in subs:
-            key = datetime.fromtimestamp(s.submitted_at).strftime("%Y-%m-%d")
-            day_counts[key] = day_counts.get(key, 0) + 1
+            if s.verdict != "AC":
+                continue
+            key = local_day(s.submitted_at)
+            solved_by_day.setdefault(key, set()).add(s.pid)
+        day_counts: dict[str, int] = {
+            d: len(v) for d, v in solved_by_day.items()
+        }
 
-        today = date.today()
-        today_key = today.strftime("%Y-%m-%d")
-        week_start = today - timedelta(days=today.weekday())
-        week_count = sum(
-            n for d, n in day_counts.items()
-            if d >= week_start.strftime("%Y-%m-%d")
-        )
+        # 核心就这三个数：做过多少、过了多少、一共交了多少次
+        tried_total = len({s.pid for s in subs})
+        solved_total = len({s.pid for s in subs if s.verdict == "AC"})
+        subs_total = len(subs)
+        rate = (solved_total / tried_total * 100) if tried_total else 0.0
 
-        cur_streak, longest = streak_days(list(day_counts.keys()))
+        self.card_solved.set_value(f"{solved_total} 题")
+        self.card_solved.set_note(
+            f"没过的还有 {tried_total - solved_total} 道"
+            if tried_total > solved_total else "全过了", P.dim2)
 
-        total_min = 0.0
-        if timestamps:
-            total_min = sum(s.minutes for s in estimate_sessions(timestamps))
+        self.card_tried.set_value(f"{tried_total} 题")
+        self.card_tried.set_note("碰过的不同题目", P.dim2)
 
-        self.card_today.set_value(f"{day_counts.get(today_key, 0)} 题")
-        yesterday = (today - timedelta(days=1)).strftime("%Y-%m-%d")
-        diff = day_counts.get(today_key, 0) - day_counts.get(yesterday, 0)
-        if diff > 0:
-            self.card_today.set_note(f"比昨天 +{diff}", P.ok)
-        elif diff < 0:
-            self.card_today.set_note(f"比昨天 {diff}", P.bad)
-        else:
-            self.card_today.set_note("跟昨天一样")
+        self.card_subs.set_value(f"{subs_total} 次")
+        # 平均每题交几次，这个数能看出「卡不卡」
+        avg = (subs_total / tried_total) if tried_total else 0
+        self.card_subs.set_note(
+            f"平均每题 {avg:.1f} 次" if tried_total else "", P.dim2)
 
-        self.card_week.set_value(f"{week_count} 题")
-        days_passed = today.weekday() + 1
-        self.card_week.set_note(f"日均 {week_count / days_passed:.1f} 题"
-                                if week_count else "")
+        self.card_rate.set_value(f"{rate:.0f}%")
+        self.card_rate.set_note("过了的 / 做过的", P.dim2)
 
-        self.card_streak.set_value(f"{cur_streak} 天")
-        self.card_streak.set_note(f"最长 {longest} 天", P.ok)
-
-        self.card_total.set_value(f"{total_min / 60:.1f} 小时")
-        self.card_total.set_note("推算值 ±15%", P.warn)
-
-        # 热力图
+        # 热力图：格子口径 = 当天 AC 的去重题数
         self.heatmap.set_data(day_counts)
         active_days = len(day_counts)
         self.heat_right.setText(
-            f"共 {len(subs)} 题 · 活跃 {active_days} 天" if subs else ""
+            f"过了 {solved_total} 道 · 活跃 {active_days} 天" if subs else ""
         )
 
         # 今日详情
+        today_key = date.today().strftime("%Y-%m-%d")
         self._fill_today(today_key, day_counts)
-
-        # 每日投入（近 28 天）
-        # 不能每个日期都把 subs 从头扫一遍——5000 条提交 × 28 天就是
-        # 十四万次 datetime 转换。先一次性按天分桶，再查表。
-        by_day: dict[str, list[int]] = {}
-        for s in subs:
-            key = datetime.fromtimestamp(s.submitted_at).strftime("%Y-%m-%d")
-            by_day.setdefault(key, []).append(s.submitted_at)
-
-        bars: list[tuple[str, float]] = []
-        for i in range(27, -1, -1):
-            key = (today - timedelta(days=i)).strftime("%Y-%m-%d")
-            ts = by_day.get(key, ())
-            mins = sum(x.minutes for x in estimate_sessions(ts)) if ts else 0.0
-            bars.append((key, mins / 60.0))
-        self.bars.set_data(bars)
 
         # rating
         ratings = store.list_cf_ratings()
         if ratings:
             pts = [(str(r["contest_id"]), float(r["new_rating"])) for r in ratings]
             self.rating_chart.set_data(pts)
-            latest = ratings[-1]["new_rating"]
-            # 更新标题里的分数
-            head = self.rating_chart.parentWidget()
-            for child in head.findChildren(QLabel):
-                if "Rating" in child.text():
-                    child.setText("Codeforces Rating")
+
+            latest = int(ratings[-1]["new_rating"])
+            peak = max(int(r["new_rating"]) for r in ratings)
+            tier = cfg.rating_tier(latest)
+
+            # 标题直接写「1479 · Specialist（青）」。
+            # 只给一个数字没人看得懂这算好还是差——CF 的段位是硬信息。
+            if hasattr(self, "rating_title"):
+                self.rating_title.setText(
+                    f'Codeforces Rating　'
+                    f'<span style="color:{tier.color}; font-weight:600;">'
+                    f'{latest} · {tier.name}</span>'
+                    f'<span style="color:{P.dim2}; font-size:10px;">'
+                    f'　{tier.cn}　最高 {peak}</span>'
+                )
         else:
             self.rating_chart.set_data([])
+            if hasattr(self, "rating_title"):
+                self.rating_title.setText("Codeforces Rating")
+                self.rating_title.setStyleSheet(
+                    f"color:{P.dim}; font-size:{SIZE.BODY}px;")
 
         self._fill_weak()
         self._fill_recent()
+
+
 
     def _fill_today(self, today_key: str, day_counts: dict[str, int]) -> None:
         # 只查今天这一天的提交，别把全部记录再捞一遍
@@ -257,41 +251,59 @@ class OverviewPage(QWidget):
             s for s in today_subs
             if datetime.fromtimestamp(s.submitted_at).strftime("%Y-%m-%d") == today_key
         ]
-        ac = sum(1 for s in subs if s.verdict == "AC")
-        bad = len(subs) - ac
-        ts = [s.submitted_at for s in subs]
-        mins = sum(x.minutes for x in estimate_sessions(ts)) if ts else 0.0
+        # 今天做了几「题」用去重 AC 数，提交数是另一回事
+        solved = len({s.pid for s in subs if s.verdict == "AC"})
+        attempts = len(subs)
 
         self.today_stat.setText(
             f'<div style="line-height:2">'
-            f'AC <b style="color:{P.ok}">{ac}</b> 题　'
-            f'未过 <b style="color:{P.bad}">{bad}</b> 题<br>'
-            f'用时 <b style="color:{P.txt}">{mins / 60:.1f}</b> 小时 '
-            f'<span style="font-size:10px;color:{P.dim2}">推算</span>'
+            f'过了 <b style="color:{P.ok}">{solved}</b> 道　'
+            f'提交 <b style="color:{P.dim}">{attempts}</b> 次'
             f'</div>'
         )
 
 
     def _fill_weak(self) -> None:
-        clear_layout(self.weak_box)
+        """总挂的知识点。
 
-        stats = self._tag_stats()
-        if not stats:
-            self.weak_box.addWidget(make_label("数据还不够，多刷几题就有了。", P.dim2, 11))
-            return
-
+        用**真实 AC 率**（AC 提交数 / 总提交数），不是「这题最后过了没」。
+        差别很大：一道题挂十次才 AC，按「最后过了」算它是 100% 通过，
+        弱点被抹平；按提交算它是 10%，一眼看出这里在漏。
+        """
+        from app.core.analysis import compute_weakness
         from app.ui.widgets.charts import ProgressRow
 
-        for name, (ac, total) in stats[:6]:
-            ratio = ac / total if total else 0
-            if ratio < 0.5:
+        clear_layout(self.weak_box)
+
+        store = self.state.store
+        subs = store.get_submissions()
+        if not subs:
+            self.weak_box.addWidget(make_label(
+                "数据还不够，多刷几题就有了。", P.dim2, 11))
+            return
+
+        probs = store.get_problems({s.pid for s in subs})
+        report = compute_weakness(subs, probs)
+        if not report.tags:
+            self.weak_box.addWidget(make_label(
+                "同一类题至少做过几次才排得出来。", P.dim2, 11))
+            return
+
+        # 概览上只放最弱的 5 个
+        for st in report.tags[:5]:
+            rate = st.ac_rate
+            if rate < report.overall_rate * 0.6:
                 c1, c2 = "#ef8a8a", P.bad
-            elif ratio < 0.7:
+            elif rate < report.overall_rate:
                 c1, c2 = "#f3c060", P.warn
             else:
                 c1, c2 = "#86d9a8", P.ok
-            row = ProgressRow(name, ratio, f"{ratio * 100:.0f}%", c1, c2)
+            row = ProgressRow(st.tag, rate, f"{rate * 100:.0f}%", c1, c2)
             row.setFixedHeight(28)
+            row.setToolTip(
+                f"{st.tag}：{st.attempts} 次提交，AC {st.ac} 次"
+                f"（真实 AC 率 {rate * 100:.0f}%）\n"
+                f"你的平均是 {report.overall_rate * 100:.0f}%")
             self.weak_box.addWidget(row)
             self.weak_box.addSpacing(2)
 
@@ -366,7 +378,7 @@ class OverviewPage(QWidget):
             )
             self.recent_box.addWidget(row)
             if i < len(subs) - 1:
-                self.recent_box.addWidget(HLine())
+                self.recent_box.addWidget(HLine(margin=6))
 
 
     def restyle(self) -> None:
@@ -380,6 +392,11 @@ class OverviewPage(QWidget):
             return
 
         # 自绘控件在数据没变时不会自己重画，得显式戳一下
-        for w in (self.heatmap, self.bars, self.rating_chart):
+        for w in (self.heatmap, self.rating_chart):
             if hasattr(w, "repaint_theme"):
                 w.repaint_theme()
+
+        # 分隔线是建成时写死颜色的，换主题得重新上色
+        for line in self.findChildren(HLine):
+            if hasattr(line, "restyle"):
+                line.restyle()

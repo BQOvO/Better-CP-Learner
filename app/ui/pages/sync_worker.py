@@ -1,6 +1,6 @@
 # Copyright (C) 2026 BQ
 #
-# 本文件是「练题台 · Better CP Learner」的一部分。
+# 本文件是「Better CPP Learner」的一部分。
 #
 # 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
 # 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
@@ -47,33 +47,40 @@ class SyncWorker(QThread):
         syncer = Syncer(store)
         errors: list[str] = []
         bits: list[str] = []
+        steps: dict[str, str] = {}
+
+        def collect(r) -> None:
+            if r.cf_submissions:
+                bits.append(f"CF {r.cf_submissions} 条")
+            if r.luogu_submissions:
+                bits.append(f"洛谷 {r.luogu_submissions} 条")
+            errors.extend(r.errors)
+            steps.update(r.steps)
 
         try:
             if self.state.cf_handle:
                 self._emit("正在同步 Codeforces…", 5)
-                r = syncer.sync_codeforces(
+                collect(syncer.sync_codeforces(
                     self.state.cf_handle,
                     progress=lambda t, p: self._emit(t, int(p * 0.5)),
-                )
-                if r.cf_submissions:
-                    bits.append(f"CF {r.cf_submissions} 条")
-                errors.extend(r.errors)
+                ))
+            else:
+                steps["codeforces"] = "跳过：没填用户名"
 
             if self.state.has_luogu_auth and not self._cancelled:
                 self._emit("正在同步洛谷…", 50)
-                r = syncer.sync_luogu(
+                collect(syncer.sync_luogu(
                     self.state.luogu_uid,
                     self.state.luogu_cookies,
                     progress=lambda t, p: self._emit(t, 50 + int(p * 0.45)),
-                )
-                if r.luogu_submissions:
-                    bits.append(f"洛谷 {r.luogu_submissions} 条")
-                errors.extend(r.errors)
+                ))
                 # 同步过程里洛谷又换过几轮 C3VK，把最后在用的那个存回去。
                 # 不然库里那份永远是上一轮的，下次冷启动第一请求就白撞。
                 c3 = getattr(syncer, "last_luogu_c3vk", "")
                 if c3 and c3 != self.state.luogu_c3vk:
                     self.state.luogu_c3vk = c3
+            else:
+                steps["luogu"] = "跳过：没登录"
 
             self._emit("正在刷新题单状态…", 96)
             for t in store.list_trainings():
@@ -82,12 +89,21 @@ class SyncWorker(QThread):
         except Exception as e:  # noqa: BLE001
             errors.append(str(e))
 
+        # 把每个平台的结果记下来，设置页和提示窗都能看
+        self.state.last_sync_steps = steps
+
         if self._cancelled:
             self.finished_ok.emit(False, "已取消")
             return
 
         if errors:
-            self.finished_ok.emit(False, "\n".join(errors[:5]))
+            detail = "\n".join(
+                f"· {k}：{v}" for k, v in steps.items() if v
+            )
+            self.finished_ok.emit(
+                False,
+                "\n".join(errors[:5]) + ("\n\n各平台情况：\n" + detail if detail else ""),
+            )
             return
 
         self._emit("完成", 100)

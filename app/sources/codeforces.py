@@ -1,6 +1,6 @@
 # Copyright (C) 2026 BQ
 #
-# 本文件是「练题台 · Better CP Learner」的一部分。
+# 本文件是「Better CPP Learner」的一部分。
 #
 # 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
 # 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
@@ -121,17 +121,78 @@ class CodeforcesSource:
 
     # -- 提交 -------------------------------------------------------------
 
-    def fetch_submissions(self) -> list[Submission]:
-        """拉全部提交。一次能拿到几千条。"""
+    # CF 单次最多给这么多。刷题超过一万条的人（打了好几年）就会漏，
+    # 所以下面按页拉。实测 tourist 5519 条、Benq 8605 条，
+    # 一般人一次就够，但别指望所有人都够。
+    PAGE_SIZE = 10000
+    MAX_PAGES = 5
+
+    def fetch_recent(self, since_ts: int = 0, limit: int = 30) -> list[Submission]:
+        """只拉最近的几条，用于高频轮询。
+
+        为什么要单独一个方法：`fetch_submissions()` 是全量（实测打
+        8573 条、3 秒多）。每 10 秒跑一次全量，网络和 CF 那边都受不了。
+
+        CF 的 user.status 是按时间倒序给的，所以取前 N 条，
+        碰到比 since_ts 更早的就停——那说明后面没有新的了。
+        """
         if not self.handle:
             return []
-        data = get_json(self.session, f"{BASE}/user.status",
-                        params={"handle": self.handle, "from": 1, "count": 10000})
+
+        data = get_json(
+            self.session, f"{BASE}/user.status",
+            params={"handle": self.handle, "from": 1, "count": max(1, limit)},
+        )
         if data.get("status") != "OK":
-            raise RuntimeError(data.get("comment", "CF 返回异常"))
+            return []
 
         out: list[Submission] = []
-        for row in data["result"]:
+        for row in data.get("result") or []:
+            ts = int(row.get("creationTimeSeconds", 0))
+            if since_ts and ts <= since_ts:
+                break
+            prob = row.get("problem", {})
+            contest = prob.get("contestId")
+            index = prob.get("index", "")
+            if contest is None or not index:
+                continue
+            verdict = VERDICT_MAP.get(row.get("verdict", ""), "")
+            if not verdict:
+                continue
+            out.append(Submission(
+                oj="codeforces",
+                local_id=f"{contest}{index}",
+                verdict=verdict,
+                submitted_at=ts,
+                title=prob.get("name", ""),
+            ))
+        return out
+
+    def fetch_submissions(self, progress=None) -> list[Submission]:
+        """拉全部提交。一次能拿一万条，超了自动翻页。"""
+        if not self.handle:
+            return []
+
+        rows: list[dict[str, Any]] = []
+        for page in range(self.MAX_PAGES):
+            start = page * self.PAGE_SIZE + 1
+            data = get_json(
+                self.session, f"{BASE}/user.status",
+                params={"handle": self.handle, "from": start,
+                        "count": self.PAGE_SIZE},
+            )
+            if data.get("status") != "OK":
+                raise RuntimeError(data.get("comment", "CF 返回异常"))
+            chunk = data.get("result") or []
+            rows.extend(chunk)
+            if progress:
+                progress(f"CF 第 {page + 1} 页，{len(rows)} 条", 20 + page * 10)
+            # 没满一页说明到头了
+            if len(chunk) < self.PAGE_SIZE:
+                break
+
+        out: list[Submission] = []
+        for row in rows:
             prob = row.get("problem", {})
             contest = prob.get("contestId")
             index = prob.get("index", "")

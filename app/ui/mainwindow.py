@@ -1,6 +1,6 @@
 # Copyright (C) 2026 BQ
 #
-# 本文件是「练题台 · Better CP Learner」的一部分。
+# 本文件是「Better CPP Learner」的一部分。
 #
 # 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
 # 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
@@ -44,7 +44,28 @@ RESIZE_MARGIN = 6
 
 
 def make_logo_pixmap(size: int = 32, rounded: bool = True) -> QPixmap:
-    """渐变方块 + 「练」字。"""
+    """应用图标：饭盆大肥鱼。
+
+    素材是 C:\\Users\\ASUS\\Pictures\\饭盆大肥鱼.jpg，已经预处理成
+    透明背景的圆形 PNG（app/resources/logo-*.png）。找不到图就退回
+    到原来那个渐变方块 +「练」字，免得图标变成一块空白。
+    """
+    from app import config as cfg
+
+    # 挑一个不小于目标的尺寸，缩放时不会糊
+    for cand in (16, 24, 26, 32, 64, 128, 256):
+        if cand >= size:
+            path = cfg.resource_path(f"resources/logo-{cand}.png")
+            if path.is_file():
+                pm = QPixmap(str(path))
+                if not pm.isNull():
+                    if pm.width() != size:
+                        pm = pm.scaled(size, size, Qt.KeepAspectRatio,
+                                       Qt.SmoothTransformation)
+                    return pm
+            break
+
+    # 兜底：原来的渐变方块
     pm = QPixmap(int(size * 2), int(size * 2))
     pm.setDevicePixelRatio(2.0)
     pm.fill(Qt.transparent)
@@ -146,6 +167,9 @@ class TitleBar(QWidget):
 
         self.sub = QLabel("")
         self.sub.setStyleSheet(f"color:{P.dim2}; font-size:11px;")
+        # 副标题不显示。以前拿来放当前页名，但侧栏已经高亮当前项了，
+        # 标题栏再来一遍是多余的。控件留着，别的地方还在 setText。
+        self.sub.setVisible(False)
         lay.addWidget(self.sub)
 
         lay.addStretch(1)
@@ -216,6 +240,31 @@ class Sidebar(QWidget):
         lay.setContentsMargins(10, 10, 10, 12)
         lay.setSpacing(3)
 
+        # 品牌区：图标 + BCL。
+        # 标题栏那边已经写了全称「Better CPP Learner」，这里放缩写，
+        # 176px 宽的侧栏塞不下一整行英文。
+        brand = QWidget()
+        brand.setStyleSheet("background: transparent;")
+        bh = QHBoxLayout(brand)
+        bh.setContentsMargins(4, 2, 4, 10)
+        bh.setSpacing(8)
+
+        logo = QLabel()
+        logo.setPixmap(make_logo_pixmap(24))
+        logo.setFixedSize(24, 24)
+        logo.setStyleSheet("background: transparent;")
+        bh.addWidget(logo)
+
+        self.brand_label = QLabel(cfg.APP_SHORT)
+        self.brand_label.setStyleSheet(
+            f"color:{P.txt}; font-size:13px; font-weight:600;"
+            f"letter-spacing:.4px; background: transparent;")
+        bh.addWidget(self.brand_label)
+        bh.addStretch(1)
+
+        lay.addWidget(brand)
+        lay.addSpacing(4)
+
         self.group = QButtonGroup(self)
         self.group.setExclusive(True)
         self.buttons: dict[str, NavButton] = {}
@@ -229,6 +278,15 @@ class Sidebar(QWidget):
             self.buttons[name] = b
 
         lay.addStretch(1)
+
+        # 立绘：只在「蓝色大肥鱼」主题下出现。
+        # 放在状态文字上面，压着侧栏底部——这样一眼就看出是这个主题，
+        # 又不挡导航。别的主题把它藏起来，不留空白。
+        self.mascot = QLabel()
+        self.mascot.setAlignment(Qt.AlignCenter)
+        self.mascot.setStyleSheet("background: transparent;")
+        self.mascot.setVisible(False)
+        lay.addWidget(self.mascot)
 
         # 底部：同步状态 + 设置
         self.sync_label = QLabel("还没同步过")
@@ -257,8 +315,39 @@ class Sidebar(QWidget):
         for n, b in self.buttons.items():
             b.setChecked(n == name)
 
+    def _apply_mascot(self) -> None:
+        """按当前主题决定要不要显示立绘。
+
+        「蓝色大肥鱼」这个主题的名字不是白叫的——光把主色调成蓝不算，
+        得让那只鲸在。所以侧栏底部放一张她的立绘，只在鲸鱼主题下出现。
+        """
+        from app.ui import theme as theme_mod
+
+        if not theme_mod.current_theme().startswith("whale"):
+            self.mascot.setVisible(False)
+            return
+
+        from PySide6.QtGui import QPixmap
+
+        path = cfg.resource_path("resources/mascot/whale-160.png")
+        if not path.is_file():
+            self.mascot.setVisible(False)
+            return
+
+        pm = QPixmap(str(path))
+        if pm.isNull():
+            self.mascot.setVisible(False)
+            return
+
+        # 侧栏 176 宽，留点边距
+        side = max(72, self.width() - 40)
+        self.mascot.setPixmap(
+            pm.scaledToWidth(min(140, side), Qt.SmoothTransformation))
+        self.mascot.setVisible(True)
+
     def restyle(self) -> None:
         """换主题后重新涂一遍。侧栏里有些颜色是建的时候写死的。"""
+        self._apply_mascot()
         self.setStyleSheet(f"""
             QWidget#sidebar {{
                 background: {P.panel};
@@ -285,12 +374,12 @@ class MainWindow(QMainWindow):
 
         theme_mod.set_theme(state.theme)
 
-        self.setWindowTitle(f"{cfg.APP_NAME} · {cfg.APP_NAME_EN}")
+        self.setWindowTitle(cfg.APP_NAME)
         self.setWindowIcon(QIcon(make_logo_pixmap(64)))
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
         self.setAttribute(Qt.WA_TranslucentBackground, False)
         self.resize(1280, 830)
-        self.setMinimumSize(1000, 660)
+        self._apply_min_size()
         self.setMouseTracking(True)
 
         self._drag_pos: Optional[QPoint] = None
@@ -326,14 +415,11 @@ class MainWindow(QMainWindow):
         cv.setContentsMargins(20, 16, 22, 18)
         cv.setSpacing(12)
 
-        # 内容区顶部：标题 + 同步按钮
+        # 内容区顶部：只留同步按钮。
+        # 页面名不在这里再写一遍——标题栏已经有大标题了，
+        # 两行标题叠着看着很傻。当前页名放到标题栏的副标题位置。
         head = QHBoxLayout()
         head.setSpacing(10)
-        self.page_title = QLabel("概览")
-        self.page_title.setStyleSheet(
-            f"color:{P.txt}; font-size:17px; font-weight:600;"
-        )
-        head.addWidget(self.page_title)
         head.addStretch(1)
 
         self.btn_sync = QPushButton("同步数据")
@@ -361,7 +447,8 @@ class MainWindow(QMainWindow):
 
         self._init_tray()
         self._init_reminder()
-        self._init_bridge()
+        self._init_toast()
+        self._init_poller()
 
         self._sync_timer = QTimer(self)
         self._reschedule_auto_sync()
@@ -372,6 +459,18 @@ class MainWindow(QMainWindow):
     def apply_theme(self) -> None:
         """把当前配色和缩放应用到整棵树。"""
         from app.ui import theme as theme_mod
+
+        # 先装 palette，再上样式表。
+        # 只上样式表的话，下拉框那种「Qt 自己填底」的控件会读到
+        # palette 里的黑色，变成纯黑一块，什么都看不见。
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance()
+        if app is not None:
+            theme_mod.apply_palette(app)
+
+        # 下拉框那种会自己解析 palette 的控件不靠 palette，靠样式表
+        # （QComboBox QAbstractItemView 那段）。这里只保证 App 级的默认值。
 
         sheet = theme_mod.current_stylesheet()
         self.setStyleSheet(sheet)
@@ -384,9 +483,7 @@ class MainWindow(QMainWindow):
         self._content.setStyleSheet(
             f"QWidget#content {{ background: {theme_mod.P.bg}; }}"
         )
-        self.page_title.setStyleSheet(
-            f"color:{theme_mod.P.txt}; font-size:17px; font-weight:600;"
-        )
+        # 页面标题已经搬到标题栏副标题，这里不再有 page_title 控件
         # 侧栏和标题栏里有直接写死颜色的控件，得重新涂一遍
         self.sidebar.restyle()
         self.titlebar.restyle()
@@ -401,6 +498,9 @@ class MainWindow(QMainWindow):
         from app.ui import theme as theme_mod
 
         theme_mod.set_theme(name)
+        # 存下来。不存的话，设置页重建时从库里读到的还是旧主题，
+        # 下拉框会显示成「浅色」而界面是鲸鱼主题——对不上。
+        self.state.store.set_setting("theme", name)
         self.apply_theme()
 
         for page in self._pages.values():
@@ -410,6 +510,32 @@ class MainWindow(QMainWindow):
                 except Exception:  # noqa: BLE001
                     pass
         self.refresh_header()
+
+    def _apply_min_size(self) -> None:
+        """按当前缩放算窗口最小尺寸。
+
+        以前写死 1000x660，问题是**缩放放大后内容也跟着变大**：
+        实测 150% 时内容真正需要 1101px 宽，窗口却卡在 1000 ——
+        右边就被「咬掉」一截，看着像控件只显示一半。
+
+        这里按缩放放大基准值。1280x830 的设计尺寸乘上比例，
+        再留一点余量，保证内容放得下。
+        """
+        from app.ui import scaling
+
+        s = scaling.current()
+        # 1150x720 是 100% 下能舒服排开的尺寸，按比例放大
+        w = max(1000, int(1150 * s))
+        h = max(660, int(720 * s))
+
+        # 别超过屏幕：最小尺寸比屏幕还大的话，窗口会卡在屏幕外，
+        # 连标题栏都拖不到。宁可让它能缩，也不要把人锁死。
+        screen = self.screen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            w = min(w, max(900, avail.width() - 20))
+            h = min(h, max(600, avail.height() - 40))
+        self.setMinimumSize(w, h)
 
     def _on_scale_changed(self) -> None:
         """换缩放：字体和样式表都按新比例重算。
@@ -431,7 +557,16 @@ class MainWindow(QMainWindow):
         h = min(int(base_h * s), screen.height() - 60)
         if not self._maximized:
             self.resize(w, h)
-        self.setMinimumSize(int(1000 * s * 0.85), int(660 * s * 0.85))
+        self._apply_min_size()
+
+        # 重建页面前先记住停在哪个页面。以前是从 page_title 读，
+        # 现在标题挪走了，改成从 stack 里的当前控件反查。
+        current = ""
+        cur_widget = self.stack.currentWidget()
+        for name, page in self._pages.items():
+            if page is cur_widget:
+                current = name
+                break
 
         # 重建页面，让写死的尺寸跟着新比例走
         while self.stack.count():
@@ -442,7 +577,6 @@ class MainWindow(QMainWindow):
         self._pages.clear()
 
         self.apply_theme()
-        current = self.page_title.text()
         self._build_pages()
         self.switch_to(current if current in self._pages else "概览")
         self.refresh_header()
@@ -552,36 +686,63 @@ class MainWindow(QMainWindow):
     # -- 页面 ------------------------------------------------------------
 
     def _build_pages(self) -> None:
-        from app.ui.pages.contests import ContestsPage
-        from app.ui.pages.overview import OverviewPage
-        from app.ui.pages.records import RecordsPage
-        from app.ui.pages.settings import SettingsPage
-        from app.ui.pages.trainings import TrainingsPage
-        from app.ui.pages.weakness import TopicsPage
+        """只建「概览」，其他页第一次点开时才建。
 
-        builders = {
-            "概览": OverviewPage,
-            "题单": TrainingsPage,
-            "比赛": ContestsPage,
-            "知识点": TopicsPage,
-            "记录": RecordsPage,
-            "设置": SettingsPage,
+        为什么这么改：实测建窗口那一下就吃掉 20MB，总共 392 个控件里
+        设置页(141) + 概览(118) 占了七成。而设置页你可能一整天都不开一次
+        ——启动就把它连同那些下拉框、输入框全建出来，纯属白占内存。
+
+        懒加载之后，启动只有概览那一页的成本；点开别的页临时多占一点，
+        切走也不回收（回收要重建，来回切会卡），但整体峰值低不少。
+        """
+        self._builders = {
+            "概览": "app.ui.pages.overview:OverviewPage",
+            "题单": "app.ui.pages.trainings:TrainingsPage",
+            "比赛": "app.ui.pages.contests:ContestsPage",
+            "知识点": "app.ui.pages.weakness:TopicsPage",
+            "记录": "app.ui.pages.records:RecordsPage",
+            "设置": "app.ui.pages.settings:SettingsPage",
         }
-        for name in self._tab_names:
-            page = builders[name](self.state)
-            self._pages[name] = page
-            self.stack.addWidget(page)
 
+        # 概览是首页，必须马上有
+        self._ensure_page("概览")
         self.switch_to("概览")
         self.refresh_header()
 
-    def switch_to(self, name: str) -> None:
+    def _ensure_page(self, name: str) -> Optional[QWidget]:
+        """按需建页面。已经在就返回现有的。"""
         page = self._pages.get(name)
+        if page is not None:
+            return page
+
+        spec = self._builders.get(name)
+        if not spec:
+            return None
+        mod_name, cls_name = spec.split(":")
+        try:
+            import importlib
+
+            mod = importlib.import_module(mod_name)
+            cls = getattr(mod, cls_name)
+            page = cls(self.state)
+        except Exception as e:  # noqa: BLE001
+            logging.getLogger(__name__).warning("页面 %s 建不起来: %s", name, e)
+            return None
+
+        self._pages[name] = page
+        self.stack.addWidget(page)
+        return page
+
+    def switch_to(self, name: str) -> None:
+        page = self._ensure_page(name)
+        if page is None:
+            return
         if page is None:
             return
         self.stack.setCurrentWidget(page)
         self.sidebar.set_current(name)
-        self.page_title.setText(name)
+        # 当前页名放标题栏副标题，不再在内容区单独占一行标题
+        self.titlebar.sub.setText(f"· {name}")
         if hasattr(page, "refresh"):
             page.refresh()
 
@@ -597,61 +758,65 @@ class MainWindow(QMainWindow):
     def refresh_header(self) -> None:
         t = self.state.last_sync_time
         self.sidebar.sync_label.setText(f"上次同步\n{t}" if t else "还没同步过")
-        self.titlebar.sub.setText("")
+        # sub 现在放当前页名，别在这里清空它
+        if not self.titlebar.sub.text():
+            self.titlebar.sub.setText(f"· {self._tab_names[0]}")
 
-    # -- 浏览器推送 ------------------------------------------------------
+    # -- 右下角提示 ------------------------------------------------------
 
-    def _init_bridge(self) -> None:
-        """起本地推送服务。
+    def _init_toast(self) -> None:
+        """接上「右下角弹一句」的通道。
 
-        这是「不要在 Python 里养浏览器」那条决定的落地：你在自己的 Edge
-        里做题，脚本把结果 POST 过来，这里收下写库。
+        设比赛提醒、记完一题这类操作，结果要当场看得见。
+        以前只写库不吭声，点完没反应，人以为按钮坏了。
         """
-        from app.core.bridge import BridgeServer
-        from app.core.push import PushReceiver
+        from app.ui.widgets.toast import ToastHost
 
-        token = self.state.store.get_setting("bridge_token", "")
-        if not token:
-            token = BridgeServer.new_token()
-            self.state.store.set_setting("bridge_token", token)
+        self._toast_host = ToastHost(self)
+        self.state.toast.connect(self._on_toast)
 
-        try:
-            port = int(self.state.store.get_setting("bridge_port", "23334"))
-        except ValueError:
-            port = 23334
+    def _on_toast(self, text: str, kind: str) -> None:
+        host = getattr(self, "_toast_host", None)
+        if host is not None:
+            host.show(text, kind)
 
-        self.receiver = PushReceiver(self.state)
-        self.bridge = BridgeServer(
-            handler=self.receiver,
-            version=cfg.VERSION,
-            token=token,
-            port=port,
-        )
-        self.state.bridge = self.bridge
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        host = getattr(self, "_toast_host", None)
+        if host is not None:
+            host._reposition()
 
-        want = self.state.store.get_setting("bridge_enabled", "1") == "1"
-        if want:
-            ok, info = self.bridge.start()
-            if not ok:
-                logging.getLogger(__name__).warning("桥接服务没起来: %s", info)
+    # -- 高频轮询 --------------------------------------------------------
 
-        # 端口被占时可能会换一个，把实际用的存下来
-        if self.bridge.running:
-            self.state.store.set_setting("bridge_port", str(self.bridge.port))
+    def _init_poller(self) -> None:
+        """短间隔增量轮询：刚 AC 完，界面上马上就能看到。
 
-        self.state.push_received.connect(self._on_push)
+        只拉最近的几十条，没有新数据就什么都不做；空闲时自动拉长间隔，
+        不烧网络。
+        """
+        from app.core.poller import FastPoller
 
-    def _on_push(self, focus: str) -> None:
-        """收到推送：刷新当前页，顺手在状态栏说一声。"""
+        self.poller = FastPoller(self.state, self)
+        self.poller.got_new.connect(self._on_poll_new)
+        self.state.poller = self.poller
+
+        if self.state.store.get_setting("fast_poll", "1") == "1":
+            self.poller.start()
+
+    def _on_poll_new(self, added: int) -> None:
+        """轮询拿到新提交了。"""
+        self.refresh_header()
         page = self.stack.currentWidget()
         if hasattr(page, "refresh"):
             try:
                 page.refresh()
             except Exception:  # noqa: BLE001
                 pass
-        if focus:
-            # 脚本告诉我们打开了哪道题，切到记录页让它出现在最上面
-            pass
+        # 只弹一句，别打断操作
+        self.state.notify_toast(f"收到 {added} 条新提交", "ok")
+
+    # -- 浏览器推送 ------------------------------------------------------
+
 
     # -- 托盘与提醒 ------------------------------------------------------
 
@@ -659,10 +824,10 @@ class MainWindow(QMainWindow):
         from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
         self.tray = QSystemTrayIcon(QIcon(make_logo_pixmap(64)), self)
-        self.tray.setToolTip(f"{cfg.APP_NAME} · {cfg.APP_NAME_EN}")
+        self.tray.setToolTip(cfg.APP_NAME)
 
         menu = QMenu()
-        act_show = menu.addAction("打开练题台")
+        act_show = menu.addAction("打开Better CPP Learner")
         act_show.triggered.connect(self._show_from_tray)
         menu.addSeparator()
         act_quit = menu.addAction("退出")
@@ -694,13 +859,28 @@ class MainWindow(QMainWindow):
         self.reminder.start()
 
     def _on_contest_due(self, contest, remaining: int, started: bool) -> None:
-        from PySide6.QtWidgets import QSystemTrayIcon
+        """比赛到点了。
+
+        分两种情况：
+          - 窗口开着：右下角浮层，同时闪一下任务栏。托盘气泡在窗口
+            前台时经常不显示（Windows 会吞掉），人根本注意不到。
+          - 窗口缩在托盘/最小化：走托盘气泡，这是唯一看得见的途径。
+        """
+        from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
         from app.ui.reminder import reminder_text
 
         title, body = reminder_text(contest, remaining, started)
-        if getattr(self, "tray", None) and self.tray.isVisible():
-            self.tray.showMessage(title, body, QSystemTrayIcon.Information, 12000)
+
+        if self.isVisible() and not self.isMinimized():
+            # 一句话说清：比赛名 + 什么时候开始
+            text = f"{title}　{contest.name[:24]}"
+            self.state.notify_toast(text, "warn")
+            # 任务栏图标闪一下，切到别的窗口也能注意到
+            QApplication.alert(self, 3000)
+        elif getattr(self, "tray", None) and self.tray.isVisible():
+            self.tray.showMessage(
+                title, body, QSystemTrayIcon.Information, 12000)
         else:
             QMessageBox.information(self, title, body)
 
@@ -709,16 +889,27 @@ class MainWindow(QMainWindow):
             page.refresh()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        """关窗口 = 缩到托盘，不弹提示。
+
+        以前每次关都弹一句「还在后台跑着…」，第一次说是必要的，第二次
+        就是烦人了。而且这句是给「以为程序没退」的人看的——可你都关了
+        好几次了，显然知道。
+
+        只有第一次关的时候提示一句，之后安静。
+        """
         from PySide6.QtWidgets import QSystemTrayIcon
 
         if getattr(self, "tray", None) and self.tray.isVisible():
             event.ignore()
             self.hide()
-            self.tray.showMessage(
-                cfg.APP_NAME,
-                "还在后台跑着，有比赛会提醒你。要彻底退出，右键托盘图标选「退出」。",
-                QSystemTrayIcon.Information, 5000,
-            )
+            # 只在第一次关的时候说一遍
+            if not self.state.store.get_setting("tray_hint_shown"):
+                self.state.store.set_setting("tray_hint_shown", "1")
+                self.tray.showMessage(
+                    cfg.APP_NAME,
+                    "缩到托盘继续跑，有比赛会提醒。彻底退出右键托盘图标。",
+                    QSystemTrayIcon.Information, 4000,
+                )
             return
         super().closeEvent(event)
 
@@ -819,7 +1010,7 @@ class MainWindow(QMainWindow):
         box.exec()
         if box.clickedButton() is btn_go:
             self.switch_to("设置")
-            page = self._pages.get("设置")
+            page = self._ensure_page("设置")
             if page is not None and hasattr(page, "_login_luogu"):
                 page._login_luogu()
 

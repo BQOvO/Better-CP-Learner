@@ -1,6 +1,6 @@
 # Copyright (C) 2026 BQ
 #
-# 本文件是「练题台 · Better CP Learner」的一部分。
+# 本文件是「Better CPP Learner」的一部分。
 #
 # 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
 # 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.core.models import Contest
+from app.ui.reminder import format_remaining
 from app.ui.state import AppState
 from app.ui.theme import P
 from app.ui.widgets.layoututil import clear_layout
@@ -197,6 +199,8 @@ class ContestsPage(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setFrameShape(QScrollArea.NoFrame)
+        # 存成属性：点「提醒」后要恢复滚动位置，不然列表重建就跳到底
+        self.scroll = scroll
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(scroll)
@@ -406,11 +410,35 @@ class ContestsPage(QWidget):
         if check_only:
             return has
 
+        # 记下滚动位置。refresh() 会重建整个列表，不恢复的话
+        # 点完提醒会「唰」地跳到底部——这就是之前说的「点提醒只让窗口
+        # 滑到最底下」。
+        bar = None
+        try:
+            bar = self.scroll.verticalScrollBar()
+            pos = bar.value()
+        except Exception:  # noqa: BLE001
+            pos = None
+
         if has:
             store.remove_reminder(contest.oj, contest.contest_id)
+            self.state.notify_toast(
+                f"已取消提醒：{contest.name[:18]}", "info")
         else:
             store.set_reminder(contest.oj, contest.contest_id, 30)
+            # 立刻给反馈。光写库不吭声，人会以为按钮坏了。
+            left = contest.start_time - int(time.time())
+            when = format_remaining(left) if left > 0 else "开赛后"
+            self.state.notify_toast(
+                f"提醒已设：{when}提前 30 分钟提醒", "ok")
+
         self.refresh()
+
+        if pos is not None and bar is not None:
+            try:
+                self.scroll.verticalScrollBar().setValue(pos)
+            except Exception:  # noqa: BLE001
+                pass
         return not has
 
 

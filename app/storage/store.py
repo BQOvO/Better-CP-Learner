@@ -1,6 +1,6 @@
 # Copyright (C) 2026 BQ
 #
-# 本文件是「练题台 · Better CP Learner」的一部分。
+# 本文件是「Better CPP Learner」的一部分。
 #
 # 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
 # 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
@@ -124,6 +124,43 @@ CREATE TABLE IF NOT EXISTS cf_ratings (
 CREATE TABLE IF NOT EXISTS settings (
     key     TEXT PRIMARY KEY,
     value   TEXT NOT NULL DEFAULT ''
+);
+
+
+-- 打卡不建表：每天做了没有、做了多久，全部从 submissions 按本地日期
+-- 算出来（见 core/analysis.py 的 compute_heatmap）。
+-- 以前这里有张 daily_log 表准备做手工打卡，但一个地方都没用到，
+-- 而且和「跟洛谷同步」的思路相冲——同步来的就是事实，不用再手填。
+
+-- 手动记录：同步拿不到的题（校内 OJ、线下赛、纸面推导）
+--
+-- 关键约束：这张表**只放手动记的东西**，绝不写进 submissions。
+-- 同步回来的数据是事实，手动标的是你的补充，两者叠加显示。
+-- 一旦混着写，下次同步就会被覆盖，或者反过来把手动的冲掉。
+CREATE TABLE IF NOT EXISTS manual_logs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    pid         TEXT NOT NULL,
+    oj          TEXT NOT NULL DEFAULT '',
+    local_id    TEXT NOT NULL DEFAULT '',
+    title       TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'ac',
+    difficulty  TEXT NOT NULL DEFAULT '',
+    tags        TEXT NOT NULL DEFAULT '[]',
+    note        TEXT NOT NULL DEFAULT '',
+    day         TEXT NOT NULL DEFAULT '',
+    created_at  INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(pid, day, status)
+);
+CREATE INDEX IF NOT EXISTS idx_manual_pid ON manual_logs(pid);
+CREATE INDEX IF NOT EXISTS idx_manual_day ON manual_logs(day);
+
+-- 题目状态的手动覆盖（比如「这题我在别处补过了」）
+-- 跟 manual_logs 分开：一个是流水账，一个是当前结论
+CREATE TABLE IF NOT EXISTS status_override (
+    pid         TEXT PRIMARY KEY,
+    status      TEXT NOT NULL DEFAULT '',
+    note        TEXT NOT NULL DEFAULT '',
+    marked_at   INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -253,21 +290,27 @@ class Store:
     # -- submissions ------------------------------------------------------
 
     def add_submissions(self, subs: Iterable[Submission]) -> int:
-        """批量写入提交，重复的忽略。返回真正新增的条数。"""
+        """批量写入提交，重复的忽略。返回真正新增的条数。
+
+        注意这里必须用 `cursor.rowcount`，不能用 `conn.total_changes`——
+        后者是**连接建立以来的累计变更数**，累加它得到的是个越来越大的
+        天文数字。之前写成 `n += c.total_changes`，导致调用方拿到的
+        「新增条数」完全不对（实测加 2 条返回 5）。
+        """
         n = 0
         with self.tx() as c:
             for s in subs:
                 try:
-                    c.execute(
+                    cur = c.execute(
                         """INSERT OR IGNORE INTO submissions
                            (pid, oj, local_id, verdict, submitted_at)
                            VALUES(?,?,?,?,?)""",
                         (s.pid, s.oj, s.local_id, s.verdict, s.submitted_at),
                     )
-                    n += c.total_changes  # 近似，实际以 rowcount 为准
+                    if cur.rowcount > 0:
+                        n += 1
                 except sqlite3.Error:
                     pass
-        # 用更准确的方式重算
         return n
 
     def replace_submissions(self, oj: str, subs: list[Submission]) -> int:
@@ -374,8 +417,13 @@ class Store:
             c.execute("DELETE FROM trainings WHERE id=?", (tid,))
 
     def list_trainings(self) -> list[Training]:
+        """题单列表，按手动顺序排。
+
+        sort_order 全为 0 时退回按创建时间倒序——新建的排前面，
+        这比按 id 正序合理（刚建的最可能要用）。
+        """
         rows = self.conn.execute(
-            "SELECT * FROM trainings ORDER BY sort_order, id"
+            "SELECT * FROM trainings ORDER BY sort_order, created_at DESC, id"
         ).fetchall()
         return [
             Training(
@@ -386,6 +434,29 @@ class Store:
             )
             for r in rows
         ]
+
+    def reorder_trainings(self, ordered_ids: list[int]) -> None:
+        """按给定顺序重排题单。整批重写，避免留下重复的 sort_order。"""
+        with self.tx() as c:
+            for i, tid in enumerate(ordered_ids):
+                c.execute("UPDATE trainings SET sort_order=? WHERE id=?",
+                          (i, tid))
+
+    def move_training(self, tid: int, delta: int) -> list[int]:
+        """把一个题单往前/往后挪 delta 位。返回新顺序。"""
+        rows = self.conn.execute(
+            "SELECT id FROM trainings ORDER BY sort_order, created_at DESC, id"
+        ).fetchall()
+        ids = [r["id"] for r in rows]
+        if tid not in ids:
+            return ids
+        i = ids.index(tid)
+        j = max(0, min(len(ids) - 1, i + delta))
+        if i == j:
+            return ids
+        ids.insert(j, ids.pop(i))
+        self.reorder_trainings(ids)
+        return ids
 
     def get_training(self, tid: int) -> Optional[Training]:
         row = self.conn.execute(
@@ -438,6 +509,57 @@ class Store:
                     "WHERE training_id=? AND pid=?",
                     (i, tid, pid),
                 )
+
+    def sort_training_items(self, tid: int, by: str = "default") -> int:
+        """按某个维度重排题单里的题，并把顺序**写死**。
+
+        为什么写死而不是只在显示时排：显示排序下次打开就没了，而这
+        个选择是有意的（「我就要按没做的排」），该记住。
+
+        可选维度：
+            default  加进来的顺序（按 sort_order 原样）
+            blank    没做的在前，然后是在较劲的，最后是过了的
+            hard     难度从高到低
+            easy     难度从低到高
+            id       按题号
+        """
+        items = self.list_training_items(tid)
+        if not items:
+            return 0
+
+        def verdict_rank(it) -> int:
+            v = (it.last_verdict or "").upper()
+            if v == "AC":
+                return 2
+            if v or it.last_submit_at:
+                return 1          # 在跟它较劲
+            return 0              # 还没做
+
+        def diff_num(it) -> int:
+            raw = ""
+            try:
+                p = self.get_problem(it.pid)
+                raw = (p.difficulty_raw or "") if p else ""
+            except Exception:  # noqa: BLE001
+                raw = ""
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                return -1
+
+        if by == "blank":
+            ordered = sorted(items, key=lambda x: (verdict_rank(x), x.sort_order))
+        elif by == "hard":
+            ordered = sorted(items, key=lambda x: (-diff_num(x), x.sort_order))
+        elif by == "easy":
+            ordered = sorted(items, key=lambda x: (diff_num(x), x.sort_order))
+        elif by == "id":
+            ordered = sorted(items, key=lambda x: x.local_id)
+        else:
+            ordered = sorted(items, key=lambda x: x.sort_order)
+
+        self.reorder_training_items(tid, [x.pid for x in ordered])
+        return len(ordered)
 
     def list_training_items(self, tid: int) -> list[TrainingItem]:
         rows = self.conn.execute(
@@ -497,11 +619,45 @@ class Store:
         return [dict(r) for r in rows]
 
     def refresh_training_verdicts(self, tid: int) -> int:
-        """把题单里每道题的最后状态从提交记录重新算一遍。"""
+        """把题单里每道题的最后状态重新算一遍。
+
+        算的时候要**把手动标记也算进去**——你在题单里点「标过了」，
+        写的是 manual_log 和 status_override，不是 submissions。
+        这里如果只读提交记录，那标完了状态还是「没做」，等于白标。
+        """
         items = self.list_training_items(tid)
         if not items:
             return 0
-        latest = self.last_verdict_map([i.pid for i in items])
+
+        # 同步来的最后状态
+        latest = dict(self.last_verdict_map([i.pid for i in items]))
+        # 手动记录里的 AC 也算
+        import time as _time
+
+        for row in self.conn.execute(
+            "SELECT pid, day FROM manual_logs "
+            "WHERE status IN ('ac','upsolved')"
+        ).fetchall():
+            pid = row["pid"]
+            if pid not in {i.pid for i in items}:
+                continue
+            cur = latest.get(pid, ("", 0))
+            if cur[0] != "AC":
+                import datetime as _dt
+                try:
+                    ts = int(_dt.datetime.strptime(
+                        row["day"], "%Y-%m-%d").timestamp())
+                except (ValueError, TypeError):
+                    ts = int(_time.time())
+                latest[pid] = ("AC", max(ts, cur[1]))
+        # override 最后压
+        for pid, o in self.get_overrides().items():
+            st = (o.get("status") or "").lower()
+            if st == "upsolved":
+                latest[pid] = ("AC", latest.get(pid, ("", 0))[1])
+            elif st == "clear":
+                latest.pop(pid, None)
+
         changed = 0
         with self.tx() as c:
             for it in items:
@@ -642,3 +798,220 @@ class Store:
             "SELECT * FROM cf_ratings ORDER BY occurred_at ASC"
         ).fetchall()
         return [dict(r) for r in rows]
+
+    # -- 按题目聚合 -------------------------------------------------------
+
+    def problem_summary(self, oj: Optional[str] = None,
+                        verdict: Optional[str] = None,
+                        search: str = "") -> list[dict[str, Any]]:
+        """按**题目**聚合，不是按提交。
+
+        看一条条提交只能知道「什么时候交了」，看不出「这题我到底试了
+        几次、最后过没过」。这个接口给的就是后者。
+        """
+        where = []
+        args: list[Any] = []
+        if oj:
+            where.append("s.oj = ?")
+            args.append(oj)
+        sql = (
+            "SELECT s.pid, s.oj, s.local_id, "
+            "       COUNT(*) AS attempts, "
+            "       SUM(CASE WHEN s.verdict='AC' THEN 1 ELSE 0 END) AS acs, "
+            "       MAX(s.submitted_at) AS last_at, "
+            "       MIN(s.submitted_at) AS first_at "
+            "FROM submissions s "
+        )
+        if where:
+            sql += "WHERE " + " AND ".join(where) + " "
+        sql += "GROUP BY s.pid"
+
+        rows = self.conn.execute(sql, args).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            pid = r["pid"]
+            last = self.conn.execute(
+                "SELECT verdict, submitted_at FROM submissions "
+                "WHERE pid=? ORDER BY submitted_at DESC, id DESC LIMIT 1",
+                (pid,),
+            ).fetchone()
+            out.append({
+                "pid": pid,
+                "oj": r["oj"],
+                "local_id": r["local_id"],
+                "title": "",
+                "attempts": r["attempts"],
+                "acs": r["acs"] or 0,
+                "last_verdict": last["verdict"] if last else "",
+                "last_at": r["last_at"] or 0,
+                "first_at": r["first_at"] or 0,
+                "solved": bool(r["acs"]),
+            })
+
+        probs = self.get_problems([x["pid"] for x in out])
+        for x in out:
+            p = probs.get(x["pid"])
+            if p:
+                x["title"] = p.title
+
+        for pid, o in self.get_overrides().items():
+            for x in out:
+                if x["pid"] != pid:
+                    continue
+                st = (o.get("status") or "").lower()
+                if st == "upsolved":
+                    x["solved"] = True
+                    x["last_verdict"] = "AC"
+                elif st == "todo":
+                    x["solved"] = False
+                break
+
+        if verdict == "solved":
+            out = [x for x in out if x["solved"]]
+        elif verdict == "unsolved":
+            out = [x for x in out if not x["solved"]]
+
+        if search:
+            q = search.lower()
+            out = [x for x in out
+                   if q in x["local_id"].lower() or q in x["title"].lower()]
+
+        out.sort(key=lambda x: -x["last_at"])
+        return out
+
+    # -- 手动记录 ---------------------------------------------------------
+
+    def add_manual_log(self, pid: str, oj: str = "", local_id: str = "",
+                       title: str = "", status: str = "ac",
+                       difficulty: str = "", tags: Optional[list] = None,
+                       note: str = "", day: str = "") -> int:
+        """记一道同步拿不到的题。
+
+        同一天同一题同一状态只留一条，重复记不会灌水。
+        """
+        import json as _json
+        import time as _time
+
+        if "-" in pid and not oj:
+            oj, _, local_id = pid.partition("-")
+        local_id = local_id or (pid.split("-", 1)[1] if "-" in pid else pid)
+        day = day or _today()
+
+        with self.tx() as c:
+            cur = c.execute(
+                """INSERT INTO manual_logs(pid, oj, local_id, title, status,
+                       difficulty, tags, note, day, created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(pid, day, status) DO UPDATE SET
+                       title=excluded.title, note=excluded.note,
+                       difficulty=excluded.difficulty, tags=excluded.tags""",
+                (pid, oj, local_id, title, status, difficulty,
+                 _json.dumps(tags or [], ensure_ascii=False),
+                 note, day, int(_time.time())),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_manual_logs(self, limit: int = 200) -> list[dict[str, Any]]:
+        import json as _json
+
+        rows = self.conn.execute(
+            "SELECT * FROM manual_logs ORDER BY day DESC, id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["tags"] = _json.loads(d.get("tags") or "[]")
+            except ValueError:
+                d["tags"] = []
+            out.append(d)
+        return out
+
+    def delete_manual_log(self, log_id: int) -> None:
+        with self.tx() as c:
+            c.execute("DELETE FROM manual_logs WHERE id=?", (log_id,))
+
+    def manual_days(self) -> dict[str, int]:
+        """手动记录按天汇总，给热力图用。"""
+        rows = self.conn.execute(
+            "SELECT day, COUNT(DISTINCT pid) n FROM manual_logs "
+            "WHERE status IN ('ac','upsolved') GROUP BY day"
+        ).fetchall()
+        return {r["day"]: r["n"] for r in rows}
+
+    # -- 状态覆盖 ---------------------------------------------------------
+
+    def set_override(self, pid: str, status: str, note: str = "") -> None:
+        """手动指定这题的状态（如「补过了」）。
+
+        不写 submissions——那是同步的事实。这里只是一层结论覆盖。
+        """
+        import time as _time
+
+        with self.tx() as c:
+            c.execute(
+                """INSERT INTO status_override(pid, status, note, marked_at)
+                   VALUES(?,?,?,?)
+                   ON CONFLICT(pid) DO UPDATE SET
+                       status=excluded.status, note=excluded.note,
+                       marked_at=excluded.marked_at""",
+                (pid, status, note, int(_time.time())),
+            )
+
+    def clear_override(self, pid: str) -> None:
+        with self.tx() as c:
+            c.execute("DELETE FROM status_override WHERE pid=?", (pid,))
+
+    def get_overrides(self) -> dict[str, dict[str, Any]]:
+        rows = self.conn.execute("SELECT * FROM status_override").fetchall()
+        return {r["pid"]: dict(r) for r in rows}
+
+    def effective_verdicts(self) -> dict[str, tuple[str, int]]:
+        """合成「最终结论」：同步的提交 + 手动覆盖 + 手动记录。
+
+        优先级：手动覆盖 > 同步最后状态 > 手动记录。
+        """
+        all_pids = [r["pid"] for r in self.conn.execute(
+            "SELECT DISTINCT pid FROM submissions").fetchall()]
+        merged = dict(self.last_verdict_map(all_pids))
+
+        for r in self.conn.execute(
+            "SELECT pid, day, status FROM manual_logs "
+            "WHERE status IN ('ac','upsolved')"
+        ).fetchall():
+            cur = merged.get(r["pid"], ("", 0))
+            if not cur[0] or cur[0] != "AC":
+                import datetime as _dt
+                try:
+                    ts = int(_dt.datetime.strptime(
+                        r["day"], "%Y-%m-%d").timestamp())
+                except ValueError:
+                    ts = 0
+                merged[r["pid"]] = ("AC", max(ts, cur[1]))
+
+        for pid, o in self.get_overrides().items():
+            st = (o.get("status") or "").lower()
+            if st == "upsolved":
+                merged[pid] = ("AC", merged.get(pid, ("", 0))[1])
+            elif st == "todo":
+                merged[pid] = ("", merged.get(pid, ("", 0))[1])
+            elif st == "attempted":
+                cur = merged.get(pid, ("", 0))
+                if cur[0] != "AC":
+                    merged[pid] = ("WA", cur[1])
+            elif st == "clear":
+                merged.pop(pid, None)
+        return merged
+
+
+
+def _today() -> str:
+    import datetime as _dt
+    return _dt.date.today().strftime("%Y-%m-%d")
+
+
+def _plus(day: str, days: int) -> str:
+    import datetime as _dt
+    d = _dt.datetime.strptime(day, "%Y-%m-%d").date()
+    return (d + _dt.timedelta(days=days)).strftime("%Y-%m-%d")

@@ -1,10 +1,10 @@
 ; ===========================================================================
-; 练题台 · Better CP Learner —— Inno Setup 安装脚本
+; Better CPP Learner —— Inno Setup 安装脚本
 ;
 ; 用法：
 ;   ISCC.exe /DAppVersion=0.5.0 installer.iss
 ;
-; 打的是一份 CPPLearner 目录（PyInstaller 的 COLLECT 产物），
+; 打的是一份 BCL 目录（PyInstaller 的 COLLECT 产物），
 ; 装完是一个单文件 setup.exe，双击就能装。
 ;
 ; 几个关键点：
@@ -17,9 +17,9 @@
   #define AppVersion "0.0.0"
 #endif
 
-#define AppName "练题台"
-#define AppNameEn "Better CP Learner"
-#define AppExe "CPPLearner.exe"
+#define AppName "Better CPP Learner"
+#define AppNameEn "Better CPP Learner"
+#define AppExe "BCL.exe"
 #define Publisher "BQ"
 #define RepoUrl "https://github.com/BQOvO/Better-CP-Learner"
 
@@ -43,7 +43,7 @@ PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 
 OutputDir=..\dist
-OutputBaseFilename=CPPLearner-{#AppVersion}-windows-x64-setup
+OutputBaseFilename=BCL-{#AppVersion}-windows-x64-setup
 SetupIconFile=..\app\resources\app.ico
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppName}
@@ -73,8 +73,8 @@ Name: "cn"; MessagesFile: "compiler:Default.isl"
 
 [CustomMessages]
 cn.CreateDesktopIcon=创建桌面快捷方式
-cn.LaunchApp=立即启动练题台
-cn.NeedClose=练题台正在运行，安装程序会先把它关掉。
+cn.LaunchApp=立即启动Better CPP Learner
+cn.NeedClose=Better CPP Learner正在运行，安装程序会先把它关掉。
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; \
@@ -82,7 +82,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; \
 
 [Files]
 ; 整个 PyInstaller 目录打进去
-Source: "..\dist\CPPLearner\*"; DestDir: "{app}"; \
+Source: "..\dist\BCL\*"; DestDir: "{app}"; \
     Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
