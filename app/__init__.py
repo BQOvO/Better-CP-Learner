@@ -16,7 +16,7 @@
 一个记录算法刷题过程的工作台。
 """
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 __app_name__ = "Better CPP Learner"
 __app_name_en__ = "Better CPP Learner"
 # 左上角导航栏顶部那个位置窄，放缩写
