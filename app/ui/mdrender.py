@@ -1,0 +1,423 @@
+# Copyright (C) 2026 BQ
+#
+# 本文件是「Better CPP Learner」的一部分。
+#
+# 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
+# 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
+# 任何更新的版本。
+#
+# 本项目基于「有用」的希望分发，但不提供任何担保，甚至不包含适销性
+# 或特定用途适用性的默示担保。详见 GNU Affero 通用公共许可证。
+#
+# 你应该已经随本项目收到了 GNU Affero 通用公共许可证的副本。
+# 如果没有，见 <https://www.gnu.org/licenses/>。
+"""把解析出来的 Markdown 画成预览。
+
+为什么不用 QTextBrowser.setMarkdown()：它生成的字符格式颜色写死成黑色，
+`document().setDefaultStyleSheet()` 对它**完全不生效**——实测字符格式里
+前景色永远是 #000000，深色主题下就是黑字黑底，什么都看不见。
+
+改成自己生成 HTML 再 setHtml()：QTextDocument 的 HTML 解析器认内联
+`style="color:..."`，这样每段颜色都能跟着配色走。
+
+整条链路：
+
+    mdparser.parse()  ->  Block 列表  ->  render_html()  ->  QTextBrowser
+
+排版和配色按 Plume / vitesse 那套来（见 app/ui/preview_theme.py），
+低饱和的自然色系，不是高饱和蓝紫。
+
+Qt 富文本有几个必须绕开的坑，写在对应代码旁边：
+  - div 上的 border-left 被完全忽略（引用块改用表格画竖线）
+  - border-radius 对表格单元格不生效（代码块靠两层底色差做卡片感）
+  - <pre> 默认 nowrap，长行会被裁掉（必须 white-space:pre-wrap）
+"""
+
+from __future__ import annotations
+
+import html as _html
+from typing import Optional
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import QTextBrowser, QWidget
+
+from app.core import mdparser as M
+from app.core.mdparser import (
+    BOLD, CODE, HIGHLIGHT, ITALIC, STRIKE, UNDERLINE, Block, Span,
+)
+from app.ui import preview_theme as PT
+from app.ui import scaling
+
+# 版心
+BODY_PX = 13.4
+MONO_PX = 12.2
+
+# 标题字号，按级别。Plume 的标题层级拉得比较开，一级明显大。
+HEAD_PX = {1: 26, 2: 20.5, 3: 16.5, 4: 14.6, 5: 13.4, 6: 13.0}
+
+
+def _esc(s: str) -> str:
+    return _html.escape(s, quote=False)
+
+
+def _attr(s: str) -> str:
+    return _html.escape(s, quote=True)
+
+
+def _tone():
+    """当前该用哪套配色。只分明暗，不跟程序主题走四套。
+
+    预览是「渲染出来的文档长什么样」，这个跟侧栏是蓝是灰无关。
+    但深色主题下用白底预览会瞎眼，所以明暗必须跟随。
+    """
+    from app.ui import theme as t
+
+    return PT.tone(t.is_dark())
+
+
+def _syn_colors() -> dict[str, str]:
+    """代码着色用的颜色，取自 vitesse 的 tokenColors。
+
+    类别名跟 app/core/cpphl.py 的产出对应。
+    """
+    tn = _tone()
+    return {
+        "comment": tn.syn_comment,
+        "string": tn.syn_string,
+        "preproc": tn.syn_preproc,
+        "number": tn.syn_number,
+        "keyword": tn.syn_keyword,
+        "type": tn.syn_type,
+        "func": tn.syn_func,
+        "plain": tn.syn_plain,
+    }
+
+
+class MdView(QTextBrowser):
+    """Markdown 预览。只负责显示，解析和生成 HTML 都在外面。"""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setFrameShape(QTextBrowser.NoFrame)
+        self.setOpenExternalLinks(True)
+        # 明确关掉横向滚动条。以前写的是
+        # `setHorizontalScrollBarPolicy(self.horizontalScrollBarPolicy())`
+        # ——把自己当前的值设回自己，等于什么也没做（写的时候想「保持原状」，
+        # 结果原状是 Qt 默认的 AsNeeded，表格一宽就冒出一条横向条，
+        # 内容还被顶得左右不齐）。预览该按宽度折行，不该让人左右拖。
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+
+        self._text = ""
+        self._blocks: list[Block] = []
+
+    # -- 对外 ------------------------------------------------------------
+
+    def set_markdown(self, text: str) -> None:
+        if text == self._text:
+            return
+        self._text = text
+        self._blocks = M.parse(text)
+        self._repaint()
+
+    def outline(self) -> list[tuple[int, str]]:
+        return M.outline(self._blocks)
+
+    def restyle(self) -> None:
+        """换主题后重新上色。内容没变，只是颜色全换一套。"""
+        self._repaint()
+
+    # -- 内部 ------------------------------------------------------------
+
+    def _repaint(self) -> None:
+        bar = self.verticalScrollBar()
+        keep = bar.value()
+        self.document().setDefaultFont(self._base_font())
+        self.setHtml(render_html(self._blocks))
+        # setHtml 会把滚动位置弹回顶上。写东西的时候预览自己往上跳，
+        # 体验非常糟——尤其是边写边看、光标在文档中段的时候。
+        bar.setValue(keep)
+
+    def _base_font(self) -> QFont:
+        f = QFont("Microsoft YaHei UI")
+        f.setPixelSize(max(1, int(round(BODY_PX * scaling.current()))))
+        return f
+
+
+def render_html(blocks: list[Block]) -> str:
+    """Block 列表 -> 一段带内联样式的 HTML。"""
+    q = scaling.current()
+    body_px = BODY_PX * q
+    mono_px = MONO_PX * q
+    tn = _tone()
+
+    parts: list[str] = [
+        f'<body style="color:{tn.text}; background:transparent; '
+        f'font-family:Microsoft YaHei UI; font-size:{body_px:.1f}px; '
+        f'line-height:1.72;">'
+    ]
+
+    # 引用块要画左边竖线。这里不能用 border-left：Qt 的富文本
+    # **完全忽略 div 上的 border-left**（连 padding-left 一起吞掉），
+    # 试过 div 和段落都不出线。表格的两列可以：一格纯色条、一格放内容。
+    i = 0
+    n = len(blocks)
+    while i < n:
+        b = blocks[i]
+
+        # 把连续的同层引用块聚成一段，一次画完——每行一张表会出缝
+        if b.quote_level and b.kind != "hr":
+            run: list[Block] = []
+            level = b.quote_level
+            while (i < n and blocks[i].quote_level == level
+                   and blocks[i].kind != "hr"):
+                run.append(blocks[i])
+                i += 1
+            inner = "".join(_render_block(x) for x in run)
+            pad = 13 * q
+            parts.append(
+                f'<table width="100%" cellspacing="0" cellpadding="0" '
+                f'style="margin:{6 * q:.0f}px 0 {10 * q:.0f}px 0;">'
+                f'<tr>'
+                # 竖线用 3px：Qt 会对窄单元格做亚像素取整，1~2px 会糊掉
+                f'<td width="3" style="background:{tn.quote_bar};">&nbsp;</td>'
+                f'<td style="padding-left:{pad:.0f}px; color:{tn.quote_text};">'
+                f'{inner}</td></tr></table>'
+            )
+            continue
+
+        parts.append(_render_block(b))
+        i += 1
+
+    parts.append("</body>")
+    return "".join(parts)
+
+
+def _render_block(b: Block) -> str:
+    q = scaling.current()
+    tn = _tone()
+    body_px = BODY_PX * q
+    mono_px = MONO_PX * q
+
+    # -- 标题 --
+    if b.kind == "heading":
+        px = HEAD_PX.get(b.level, 13.4) * q
+        if b.level == 1:
+            color = tn.h1
+        elif b.level == 2:
+            color = tn.h2
+        else:
+            color = tn.h3
+        top = {1: 6, 2: 26, 3: 20, 4: 15}.get(b.level, 12) * q
+        bottom = {1: 14, 2: 11, 3: 7, 4: 5}.get(b.level, 4) * q
+
+        title = (
+            f'<span style="color:{color}; font-size:{px:.1f}px; '
+            f'font-weight:600;">{_inline(b.spans)}</span>'
+        )
+
+        # 一级二级标题下面那条线，**不能用 div 的 border-bottom**——
+        # Qt 富文本对 div 的 border-* 全部忽略（border-left 也是这个原因
+        # 失效的）。表格能画：上面一格放标题，下面一格当线。
+        # 那条线的单元格要 font-size:1px，否则被 &nbsp; 撑成粗块。
+        if b.level <= 2:
+            return (
+                f'<table width="100%" cellspacing="0" cellpadding="0" '
+                f'style="margin:{top:.0f}px 0 {bottom:.0f}px 0;">'
+                f'<tr><td style="padding-bottom:{8 * q:.0f}px;">{title}</td></tr>'
+                f'<tr><td style="background:{tn.rule}; '
+                f'font-size:1px; line-height:1px;">&nbsp;</td></tr>'
+                f'</table>'
+            )
+
+        return (
+            f'<div style="margin:{top:.0f}px 0 {bottom:.0f}px 0; '
+            f'line-height:1.35;">{title}</div>'
+        )
+
+    # -- 正文 --
+    if b.kind == "para":
+        return (
+            f'<div style="margin:0 0 {11 * q:.0f}px 0; '
+            f'line-height:1.78; color:{tn.text};">{_inline(b.spans)}</div>'
+        )
+
+    # -- 列表 --
+    if b.kind == "list":
+        # 缩进只靠 margin-left。以前用 text-indent 负值做悬垂缩进，
+        # Qt 会把标记整个推出可视区裁掉——预览里列表一条都没了。
+        # 宁可对齐差一点，也不能把内容弄丢。
+        indent = (20 * b.depth + 18) * q
+        if b.checked is not None:
+            mark_color = tn.link if b.checked else tn.faint
+        elif b.ordered:
+            mark_color = tn.muted
+        else:
+            mark_color = tn.muted
+        lead = (
+            f'<span style="color:{mark_color}; font-weight:600;">'
+            f'{_esc(b.marker)}</span>&nbsp;&nbsp;'
+        )
+        return (
+            f'<div style="margin:0 0 {4 * q:.0f}px {indent:.0f}px; '
+            f'line-height:1.7; color:{tn.text};">'
+            f'{lead}{_inline(b.spans)}</div>'
+        )
+
+    # -- 代码块 --
+    if b.kind == "code":
+        # 三个都踩过的坑，改之前先看完：
+        #
+        # 1. 用 table 而不是 div 包 <pre>：Qt 会把 HTML 源码里的换行拆成
+        #    多个段落，div 的背景只铺满第一段。多行代码就变成「首行有底、
+        #    其余裸奔」，远看像一道细黑杠。表格单元格的背景是整格铺的。
+        #
+        # 2. <pre> 必须写 white-space:pre-wrap：Qt 默认 nowrap，长行直接
+        #    横向溢出被裁掉——预览那栏本来就窄，一行树状数组就没了。
+        #
+        # 3. 不用圆角、不画外边框：Qt 富文本的 border-radius 对表格单元格
+        #    完全不生效，画出来还是直角。真圆角只有一条路——把整块画成图片
+        #    塞进去，但那样代码**选中复制不出来**（实测全选只得一个 ￼）。
+        #    为了圆角丢掉「能复制去跑」不值。改用两层底色差做卡片感。
+        label = b.lang.strip() or "code"
+        head = (
+            f'<tr><td style="background:{tn.block_head_bg}; '
+            f'padding:{7 * q:.0f}px {15 * q:.0f}px;">'
+            f'<span style="color:{tn.block_head_fg}; '
+            f'font-family:Consolas; font-size:{mono_px * 0.82:.1f}px; '
+            f'letter-spacing:1px;">{_esc(label)}</span>'
+            f'</td></tr>'
+        )
+        return (
+            f'<table width="100%" cellspacing="0" cellpadding="0" '
+            f'style="margin:{8 * q:.0f}px 0 {16 * q:.0f}px 0;">'
+            f'{head}'
+            f'<tr><td style="background:{tn.block_bg}; '
+            f'padding:{13 * q:.0f}px {15 * q:.0f}px;">'
+            f'<pre style="font-family:Consolas; font-size:{mono_px:.1f}px; '
+            f'color:{tn.text}; margin:0; white-space:pre-wrap;">'
+            f'{_code_html(b)}</pre>'
+            f'</td></tr></table>'
+        )
+
+    # -- 分隔线 --
+    if b.kind == "hr":
+        return (
+            f'<div style="border-top:1px solid {tn.rule}; '
+            f'margin:{14 * q:.0f}px 0 {14 * q:.0f}px 0;"></div>'
+        )
+
+    # -- 表格 --
+    if b.kind == "table":
+        return _render_table(b, body_px)
+
+    return ""
+
+
+def _code_html(b: Block) -> str:
+    """代码块正文，带语法着色。
+
+    着色让「注释 / 字符串 / 关键字」一眼分开——赛场翻板子时，
+    `if (fa[x] == x)` 和上面两行注释糊成一片是最费时间的事。
+    """
+    from app.core import cpphl
+
+    colors = _syn_colors()
+    src = "\n".join(b.lines)
+    toks = cpphl.tokenize(src, b.lang)
+
+    out: list[str] = []
+    for text, kind in toks:
+        esc = _esc(text)
+        color = colors.get(kind, colors["plain"])
+        if kind == "plain":
+            out.append(esc)
+        else:
+            out.append(f'<span style="color:{color};">{esc}</span>')
+    return "".join(out)
+
+
+def _render_table(b: Block, body_px: float) -> str:
+    q = scaling.current()
+    tn = _tone()
+    ncol = max((len(r) for r in b.rows), default=1) or 1
+
+    cell_pad = 8 * q
+    rows_html: list[str] = []
+
+    for ri, row in enumerate(b.rows):
+        is_head = ri == 0
+        cells: list[str] = []
+        for ci in range(ncol):
+            spans = row[ci] if ci < len(row) else []
+            align = b.aligns[ci] if ci < len(b.aligns) else "left"
+            bg = tn.table_head_bg if is_head else "transparent"
+            color = tn.text_strong if is_head else tn.text
+            weight = "600" if is_head else "400"
+            cells.append(
+                f'<td style="background:{bg}; color:{color}; '
+                f'font-weight:{weight}; text-align:{align}; '
+                f'padding:{cell_pad:.0f}px {cell_pad * 1.5:.0f}px; '
+                f'border-bottom:1px solid {tn.table_line};">{_inline(spans)}</td>'
+            )
+        rows_html.append("<tr>" + "".join(cells) + "</tr>")
+
+    return (
+        f'<table width="100%" cellspacing="0" cellpadding="0" '
+        f'style="margin:{8 * q:.0f}px 0 {16 * q:.0f}px 0; '
+        f'border-collapse:collapse; font-size:{body_px * 0.95:.1f}px;">'
+        + "".join(rows_html) + "</table>"
+    )
+
+
+def _inline(spans: list[Span]) -> str:
+    """把一组 span 拼成 HTML。"""
+    q = scaling.current()
+    tn = _tone()
+    mono_px = MONO_PX * q
+
+    out: list[str] = []
+    for sp in spans:
+        if not sp.text:
+            continue
+        txt = _esc(sp.text).replace("\n", "<br>")
+
+        style: list[str] = []
+        if sp.flags & BOLD:
+            style.append("font-weight:600")
+            style.append(f"color:{tn.text_strong}")
+        if sp.flags & ITALIC:
+            style.append("font-style:italic")
+        if sp.flags & STRIKE:
+            style.append("text-decoration:line-through")
+            style.append(f"color:{tn.muted}")
+        if sp.flags & UNDERLINE:
+            style.append("text-decoration:underline")
+        if sp.flags & CODE:
+            style.append("font-family:Consolas")
+            style.append(f"font-size:{mono_px:.1f}px")
+            style.append(f"background:{tn.code_bg}")
+            style.append(f"color:{tn.code_fg}")
+        if sp.flags & HIGHLIGHT:
+            # Plume 的马克笔是半透明的荧光笔感，不是实心色块。
+            # Qt 支持 rgba，这里用低透明度让底下的文字透出来一点。
+            style.append(f"background:{tn.mark_bg}")
+            style.append(f"color:{tn.mark_fg}")
+        if sp.image:
+            style.append(f"color:{tn.link}")
+            style.append("text-decoration:underline")
+            txt = f"[图] {txt}"
+        elif sp.href:
+            style.append(f"color:{tn.link}")
+
+        if style:
+            txt = f'<span style="{"; ".join(style)};">{txt}</span>'
+
+        if sp.href:
+            txt = (
+                f'<a href="{_attr(sp.href)}" style="color:{tn.link}; '
+                f'text-decoration:none;">{txt}</a>'
+            )
+        out.append(txt)
+    return "".join(out)

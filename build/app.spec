@@ -71,6 +71,7 @@ hiddenimports = [
     "app.ui.pages.weakness",
     "app.ui.pages.records",
     "app.ui.pages.settings",
+    "app.ui.pages.templates",
     "app.ui.pages.login_dialog",
     "app.ui.pages.manual_log",
     "app.ui.pages.sync_worker",
@@ -78,6 +79,13 @@ hiddenimports = [
     "app.core.cookies",
     "app.core.pack",
     "app.core.analysis",
+    # 模板页这几个都是静态 import，正常能扫到；列出来同样是双保险。
+    "app.core.mdparser",
+    "app.core.cpphl",
+    "app.core.mdexport",
+    "app.ui.mdrender",
+    "app.ui.icons",
+    "app.ui.preview_theme",
 ]
 
 # 明确排除，减点体积（用不到的东西）

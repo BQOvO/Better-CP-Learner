@@ -1,0 +1,468 @@
+# Copyright (C) 2026 BQ
+#
+# 本文件是「Better CPP Learner」的一部分。
+#
+# 本项目是自由软件：你可以依据 GNU Affero 通用公共许可证（AGPL-3.0）
+# 的条款重新分发和/或修改它，无论是许可证的第 3 版，还是（按你的选择）
+# 任何更新的版本。
+#
+# 本项目基于「有用」的希望分发，但不提供任何担保，甚至不包含适销性
+# 或特定用途适用性的默示担保。详见 GNU Affero 通用公共许可证。
+#
+# 你应该已经随本项目收到了 GNU Affero 通用公共许可证的副本。
+# 如果没有，见 <https://www.gnu.org/licenses/>。
+"""一个够用的 Markdown 解析器。
+
+为什么不用 QTextDocument.setMarkdown()：它把文字颜色写死成黑色，
+实测 `setDefaultStyleSheet()` 对它**完全不生效**（字符格式里 fg 永远是
+#000000）。本项目有四套主题，其中两套是深色底——黑字黑底，等于看不见。
+所以预览这条路只能自己走：解析成中间结构，再用当前配色画出来。
+
+只做写题解、写模板真正会用到的那些语法，不追求 CommonMark 全通过：
+
+    # 标题        ###### 六级
+    **粗**  __粗__   *斜*  _斜_  ~~删除~~  `行内代码`
+    ***粗斜***   ==高亮==
+    - 无序 / * 无序 / + 无序（支持嵌套）
+    1. 有序（支持嵌套）
+    - [ ] 待办 / - [x] 做完
+    > 引用（可以多行）
+    ``` 围栏代码块（带语言名）
+    | 表格 | 支持对齐 |
+    --- 分隔线
+    [文字](链接)  <http://自动链接>
+    段落里**行尾两个空格**才算换行，这是 Markdown 的规矩
+    `==高亮==` 是个非标准扩展，但写题解时标重点很顺手，就留下了
+    `<u>下划线</u>` / `<span style="color:...">` 这类内联 HTML 不做支持：
+    解析器不认 HTML，写进去会原样显示成标签（写模板时容易误以为是 bug）
+
+中间结构是一棵扁平的列表：Block(kind, ...) + Span(text, style)。
+渲染层拿到它就能按主题上色，也方便后面做「导出成 HTML」。
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Optional
+
+# ---------------------------------------------------------------------------
+# 行内样式
+# ---------------------------------------------------------------------------
+
+# 每个 span 带一组布尔标记 + 可选链接。用位掩码而不是嵌套对象，
+# 因为渲染的时候是一段一段画的，嵌套关系它用不上。
+BOLD = 1 << 0
+ITALIC = 1 << 1
+STRIKE = 1 << 2
+CODE = 1 << 3
+HIGHLIGHT = 1 << 4
+UNDERLINE = 1 << 5
+# 图片标记。日常用不上位运算，但渲染层要知道「这段是图片的 alt」，
+# 用来决定要不要补个图标、走不一样的样式。
+IMAGE_FLAG = 1 << 6
+
+
+@dataclass
+class Span:
+    """一段同样式的小文字。"""
+
+    text: str
+    flags: int = 0
+    href: str = ""
+    # 内嵌图片 `![说明](url)`。按 Markdown 的语义它跟链接是两回事，
+    # 但 Qt 的富文本里显示不了本地图片，所以渲染层按链接画——
+    # 至少点得开，不会像之前那样把 `!` 剩在正文里。
+    image: bool = False
+
+
+@dataclass
+class Block:
+    """一个块级元素。
+
+    kind 取值：heading / para / code / quote / list / hr / table / blank
+    """
+
+    kind: str
+    spans: list[Span] = field(default_factory=list)
+    level: int = 0                 # heading 的级别（1~6）
+    # list
+    ordered: bool = False
+    marker: str = ""               # "•" / "1." / "☐" / "☑"
+    depth: int = 0                 # 列表嵌套层数
+    checked: Optional[bool] = None  # 任务列表：True 做了 / False 没做 / None 不是任务
+    # code
+    lang: str = ""
+    lines: list[str] = field(default_factory=list)
+    # table
+    rows: list[list[list[Span]]] = field(default_factory=list)
+    aligns: list[str] = field(default_factory=list)   # left / center / right
+    header: bool = False
+    # 被几层引用包着。0 = 不在引用里。渲染时按它缩进、画左边竖线，
+    # 而不是用一个空的 quote 块把里面撑起来——那样会多画一个空框。
+    quote_level: int = 0
+
+
+# ---------------------------------------------------------------------------
+# 行内解析
+# ---------------------------------------------------------------------------
+
+# 顺序有讲究：先长的后短的，先代码后强调。
+# 代码里的 `**` 不该被当成粗体，所以 `...` 必须最先吃掉。
+_INLINE_RULES = [
+    ("code", re.compile(r"`([^`\n]+)`")),
+    # <u>...</u> 是内联 HTML，标准 Markdown 不认，但工具栏有「下划线」
+    # 按钮，而且这确实是最省事的写法。支持一下，省得按了没反应。
+    ("underline", re.compile(r"<u>(.+?)</u>", re.I | re.S)),
+    ("bolditalic", re.compile(r"\*\*\*(?=\S)(.+?)(?<=\S)\*\*\*")),
+    ("bold", re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")),
+    ("bold_u", re.compile(r"__(?=\S)(.+?)(?<=\S)__")),
+    ("strike", re.compile(r"~~(?=\S)(.+?)(?<=\S)~~")),
+    ("highlight", re.compile(r"==(?=\S)(.+?)(?<=\S)==")),
+    ("italic", re.compile(r"(?<![\w*])\*(?=\S)(.+?)(?<=\S)\*(?![\w*])")),
+    ("italic_u", re.compile(r"(?<![\w_])_(?=\S)(.+?)(?<=\S)_(?![\w_])")),
+]
+
+_LINK_RE = re.compile(r"\[([^\]\n]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+# `![说明](url "标题")`。必须在 _LINK_RE 之前匹配，否则前面的 `!`
+# 会被当成普通字符留在正文里（实测会出来一个孤零零的感叹号）。
+_IMAGE_RE = re.compile(
+    r"!\[([^\]\n]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+_AUTOLINK_RE = re.compile(r"<(https?://[^>\s]+)>")
+_URL_RE = re.compile(r"(?<![\w(])(https?://[^\s<>)\]]+)")
+
+
+def _split_inline(text: str, flags: int = 0,
+                  href: str = "") -> list[Span]:
+    """把一行文字切成带样式的 span 列表。
+
+    做法是「找到最靠前的一个标记，切开，递归处理两边」。
+    递归深度受文本长度限制，正常题解不会嵌套十几层。
+    """
+    if not text:
+        return []
+
+    best_pos = len(text)
+    best_rule = ""
+    best_m = None
+
+    # 链接优先：链接文字里可能还有粗体，那个交给内层递归处理
+    for name, rx in (
+        ("image", _IMAGE_RE),
+        ("link", _LINK_RE),
+        ("autolink", _AUTOLINK_RE),
+    ):
+        m = rx.search(text)
+        if m and m.start() < best_pos:
+            best_pos, best_rule, best_m = m.start(), name, m
+
+    for name, rx in _INLINE_RULES:
+        m = rx.search(text)
+        if m and m.start() < best_pos:
+            best_pos, best_rule, best_m = m.start(), name, m
+
+    if best_m is None:
+        return [Span(text, flags, href)]
+
+    out: list[Span] = []
+    if best_pos > 0:
+        out.extend(_split_inline(text[:best_pos], flags, href))
+
+    if best_rule == "image":
+        # 图片按普通链接处理：文字用 alt，链接指向原图。
+        # 没写 alt 的话补一句「图片」，不然预览里空着，看着像丢了东西。
+        alt, url = best_m.group(1), best_m.group(2)
+        out.append(Span(alt or "图片", flags | IMAGE_FLAG, url, image=True))
+    elif best_rule == "link":
+        label, url = best_m.group(1), best_m.group(2)
+        out.extend(_split_inline(label, flags, url))
+    elif best_rule == "autolink":
+        url = best_m.group(1)
+        out.append(Span(url, flags | UNDERLINE, url))
+    else:
+        inner = best_m.group(1)
+        add = {
+            "code": CODE,
+            "underline": UNDERLINE,
+            "bold": BOLD,
+            "bold_u": BOLD,
+            "bolditalic": BOLD | ITALIC,
+            "strike": STRIKE,
+            "highlight": HIGHLIGHT,
+            "italic": ITALIC,
+            "italic_u": ITALIC,
+        }[best_rule]
+        # 代码里不再解析别的标记，直接成段
+        if best_rule == "code":
+            out.append(Span(inner, flags | add, href))
+        else:
+            out.extend(_split_inline(inner, flags | add, href))
+
+    rest = text[best_m.end():]
+    if rest:
+        out.extend(_split_inline(rest, flags, href))
+    return out
+
+
+def _plain(spans: list[Span]) -> str:
+    return "".join(s.text for s in spans)
+
+
+# ---------------------------------------------------------------------------
+# 块级解析
+# ---------------------------------------------------------------------------
+
+_FENCE_RE = re.compile(r"^(\s*)(`{3,}|~{3,})\s*([^\s`]*)")
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+_HR_RE = re.compile(r"^\s{0,3}([-*_])(?:\s*\1){2,}\s*$")
+_QUOTE_RE = re.compile(r"^\s{0,3}>\s?(.*)$")
+_UL_RE = re.compile(r"^(\s*)([-*+])\s+(.*)$")
+_OL_RE = re.compile(r"^(\s*)(\d{1,9})[.)]\s+(.*)$")
+_TASK_RE = re.compile(r"^\[([ xX])\]\s+(.*)$")
+_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$")
+# 缩进代码块：行首 4 空格或一个 tab
+_INDENT_CODE_RE = re.compile(r"^(?: {4}|\t)")
+
+
+def _table_cells(line: str) -> list[str]:
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        s = s[:-1]
+    # 转义过的竖线先占个位，别被当成分隔
+    s = s.replace(r"\|", "\x00")
+    return [c.strip().replace("\x00", "|") for c in s.split("|")]
+
+
+def _align_of(cell: str) -> str:
+    c = cell.strip()
+    if c.startswith(":") and c.endswith(":"):
+        return "center"
+    if c.endswith(":"):
+        return "right"
+    return "left"
+
+
+def parse(text: str, quote_level: int = 0) -> list[Block]:
+    """把整篇 Markdown 解析成块列表。
+
+    quote_level 只是往下传：引用里再解析出来的块，会被标成「在几层引用里」。
+    """
+    # 从 Windows 记事本、以及带 BOM 的 UTF-8 文件读进来，开头会有一个
+    # U+FEFF。不去掉的话第一个 `#` 前面多了个看不见的字符，标题就认不出来。
+    src = (text or "").lstrip("\ufeff")
+    lines = src.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    blocks: list[Block] = []
+    i = 0
+    n = len(lines)
+
+    while i < n:
+        line = lines[i]
+
+        # 空行
+        if not line.strip():
+            i += 1
+            continue
+
+        # 缩进代码块：行首 4 个空格。
+        #
+        # 这是 Markdown 的老写法，但从别处（博客、题库题解、PDF 复制）
+        # 抄题解进来时最常见的形态——网上很多题解的代码没有围栏，
+        # 只有缩进。不认它的话，整段代码会被当成普通段落，空格全被
+        # 合并、行挤成一坨，看着像乱码。
+        #
+        # 必须在列表之后判断？不——必须在**列表之前**排除掉列表项里的
+        # 缩进，所以这里要求「4 空格缩进 + 不是列表项」。
+        if _INDENT_CODE_RE.match(line) and not _UL_RE.match(line.lstrip()):
+            body2: list[str] = []
+            while i < n:
+                cur = lines[i]
+                if _INDENT_CODE_RE.match(cur):
+                    # 去掉 4 个空格（或一个 tab），其余缩进保留
+                    body2.append(re.sub(r"^(?: {4}|\t)", "", cur, count=1))
+                    i += 1
+                elif not cur.strip():
+                    # 空行接空行：只有后面还有缩进代码才算这一段的一部分
+                    j = i + 1
+                    while j < n and not lines[j].strip():
+                        j += 1
+                    if j < n and _INDENT_CODE_RE.match(lines[j]):
+                        body2.extend([""] * (j - i))
+                        i = j
+                    else:
+                        break
+                else:
+                    break
+            while body2 and not body2[-1].strip():
+                body2.pop()
+            blocks.append(Block("code", lang="", lines=body2))
+            continue
+
+        # 围栏代码块：里面的东西一个字都不解析
+        m = _FENCE_RE.match(line)
+        if m:
+            fence = m.group(2)
+            lang = m.group(3)
+            body: list[str] = []
+            i += 1
+            while i < n:
+                close = lines[i].strip()
+                if close.startswith(fence[0] * len(fence)) and \
+                        set(close) <= {fence[0]}:
+                    i += 1
+                    break
+                body.append(lines[i])
+                i += 1
+            blocks.append(Block("code", lang=lang, lines=body))
+            continue
+
+        # 分隔线（必须在列表之前判断：`- - -` 会被当成列表）
+        if _HR_RE.match(line):
+            blocks.append(Block("hr"))
+            i += 1
+            continue
+
+        # 标题
+        m = _HEADING_RE.match(line)
+        if m:
+            blocks.append(Block(
+                "heading", _split_inline(m.group(2)), level=len(m.group(1))))
+            i += 1
+            continue
+
+        # 表格：当前行带竖线，下一行是分隔行
+        if "|" in line and i + 1 < n and _TABLE_SEP_RE.match(lines[i + 1]):
+            head = _table_cells(line)
+            aligns = [_align_of(c) for c in _table_cells(lines[i + 1])]
+            rows: list[list[list[Span]]] = []
+            rows.append([_split_inline(c) for c in head])
+            i += 2
+            while i < n and "|" in lines[i] and lines[i].strip():
+                rows.append([_split_inline(c) for c in _table_cells(lines[i])])
+                i += 1
+            # 对齐数组补齐到列数
+            while len(aligns) < len(head):
+                aligns.append("left")
+            blocks.append(Block("table", rows=rows, aligns=aligns[:len(head)]))
+            continue
+
+        # 引用：连着几行 > 合成一块
+        if _QUOTE_RE.match(line):
+            quota: list[str] = []
+            while i < n:
+                mq = _QUOTE_RE.match(lines[i])
+                if not mq:
+                    break
+                quota.append(mq.group(1))
+                i += 1
+            # 引用内部再按块解析一遍（题解里常见「引用一段代码」）。
+            # 不用一个空的 quote 块包起来——直接把这些块的 quote_level 加一，
+            # 渲染时按层缩进、画竖线，不会多出一个空框。
+            blocks.extend(parse("\n".join(quota), quote_level + 1))
+            continue
+
+        # 列表
+        m = _UL_RE.match(line) or _OL_RE.match(line)
+        if m:
+            ordered = bool(_OL_RE.match(line))
+            while i < n:
+                m = (_OL_RE.match(lines[i]) if ordered
+                     else _UL_RE.match(lines[i]))
+                if not m:
+                    # 列表项之间的空行不算结束，后面还有列表项就继续
+                    if not lines[i].strip():
+                        j = i + 1
+                        while j < n and not lines[j].strip():
+                            j += 1
+                        if j < n:
+                            nxt = (_OL_RE.match(lines[j]) if ordered
+                                   else _UL_RE.match(lines[j]))
+                            if nxt:
+                                i = j
+                                continue
+                    break
+                indent = len(m.group(1).expandtabs(4))
+                content = m.group(3)
+                checked: Optional[bool] = None
+                mt = _TASK_RE.match(content)
+                if mt and not ordered:
+                    checked = mt.group(1).lower() == "x"
+                    content = mt.group(2)
+                marker = (f"{m.group(2)}." if ordered else "•")
+                if checked is not None:
+                    # 用 □ / ✓ 而不是 ☐ / ☑：后两个在微软雅黑里没有字形，
+                    # 预览里会显示成一个空豆腐块（实测）。这两个是中文
+                    # 标点区里的常用符号，字体一定带。
+                    marker = "✓" if checked else "□"
+                blocks.append(Block(
+                    "list", _split_inline(content),
+                    ordered=ordered, marker=marker,
+                    depth=min(indent // 2, 4),
+                    checked=checked,
+                ))
+                i += 1
+            continue
+
+        # 普通段落：一直吃到空行或者下一个块的开头
+        para: list[str] = []
+        while i < n and lines[i].strip():
+            l2 = lines[i]
+            if para and (
+                _FENCE_RE.match(l2) or _HEADING_RE.match(l2)
+                or _HR_RE.match(l2) or _QUOTE_RE.match(l2)
+                or _UL_RE.match(l2) or _OL_RE.match(l2)
+                or ("|" in l2 and i + 1 < n and _TABLE_SEP_RE.match(lines[i + 1]))
+            ):
+                break
+            para.append(l2)
+            i += 1
+
+        # 段落里的软换行：行尾两个空格（或反斜杠）才是硬换行。
+        # 这一点照 CommonMark 来——不然中文段落每敲一次回车就断一行，
+        # 预览里全是碎句。
+        merged: list[Span] = []
+        for k, p in enumerate(para):
+            hard = p.endswith("  ") or p.endswith("\\")
+            piece = p.rstrip("\\") if p.endswith("\\") else p
+            merged.extend(_split_inline(piece))
+            if k < len(para) - 1:
+                merged.append(Span("\n" if hard else " "))
+        blocks.append(Block("para", merged))
+
+    # 本层新建的块还没标引用层数（默认 0）；从嵌套 parse 回来的块已经标好了，
+    # 它们是非 0 的，别覆盖。
+    if quote_level:
+        for b in blocks:
+            if not b.quote_level:
+                b.quote_level = quote_level
+
+    return blocks
+
+
+# ---------------------------------------------------------------------------
+# 大纲（给预览左边那栏用）
+# ---------------------------------------------------------------------------
+
+def outline(blocks: list[Block]) -> list[tuple[int, str]]:
+    """取出所有标题，(级别, 文字)，用来生成目录。"""
+    return [(b.level, _plain(b.spans).strip())
+            for b in blocks if b.kind == "heading" and _plain(b.spans).strip()]
+
+
+# ---------------------------------------------------------------------------
+# 统计
+# ---------------------------------------------------------------------------
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def stats(text: str) -> tuple[int, int]:
+    """(字数, 行数)。中文按字算，英文按词算，这是写作时最常用的口径。"""
+    src = text or ""
+    cjk = len(_CJK_RE.findall(src))
+    # 去掉中文和 markdown 标记后剩下的按空格切词
+    rest = _CJK_RE.sub(" ", src)
+    rest = re.sub(r"[#*`>~=|_\-\[\]()]", " ", rest)
+    words = [w for w in rest.split() if w]
+    return cjk + len(words), src.count("\n") + 1

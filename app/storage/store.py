@@ -162,6 +162,10 @@ CREATE TABLE IF NOT EXISTS status_override (
     note        TEXT NOT NULL DEFAULT '',
     marked_at   INTEGER NOT NULL DEFAULT 0
 );
+
+-- 参赛模板就只有一份，存在 settings 表的 template_content 里，
+-- 不单独建表。2026-12-08 之前试过"模板库 + 引用名 + 拼单文件"那套，
+-- 方向上做过头了：他要的是一张速查纸，不是文件管理系统。
 """
 
 
@@ -1003,6 +1007,7 @@ class Store:
             elif st == "clear":
                 merged.pop(pid, None)
         return merged
+
 
 
 

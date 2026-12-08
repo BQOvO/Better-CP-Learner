@@ -49,6 +49,7 @@ from app.ui.pages.contests import ContestsPage
 from app.ui.pages.overview import OverviewPage
 from app.ui.pages.records import RecordsPage
 from app.ui.pages.settings import SettingsPage
+from app.ui.pages.templates import TemplatesPage
 from app.ui.pages.trainings import TrainingsPage
 from app.ui.pages.weakness import TopicsPage
 
@@ -300,7 +301,7 @@ class Sidebar(QWidget):
         self.group.setExclusive(True)
         self.buttons: dict[str, NavButton] = {}
 
-        names = ["概览", "题单", "比赛", "知识点", "记录"]
+        names = ["概览", "题单", "比赛", "知识点", "记录", "模板"]
         for name in names:
             b = NavButton(name)
             b.clicked.connect(lambda _=False, n=name: on_nav(n))
@@ -466,7 +467,7 @@ class MainWindow(QMainWindow):
         root.addLayout(body, 1)
 
         self._pages: dict[str, QWidget] = {}
-        self._tab_names = ["概览", "题单", "比赛", "知识点", "记录", "设置"]
+        self._tab_names = ["概览", "题单", "比赛", "知识点", "记录", "模板", "设置"]
 
         self.apply_theme()
         self._build_pages()
@@ -738,6 +739,7 @@ class MainWindow(QMainWindow):
             "比赛": ContestsPage,
             "知识点": TopicsPage,
             "记录": RecordsPage,
+            "模板": TemplatesPage,
             "设置": SettingsPage,
         }
 
