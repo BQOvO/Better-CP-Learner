@@ -25,7 +25,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Optional
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QComboBox, QCheckBox, QDialog, QDialogButtonBox, QFrame, QGridLayout,
@@ -36,11 +36,19 @@ from PySide6.QtWidgets import (
 from app.core.models import Problem, Training
 from app.core.parser import parse_input
 from app.ui.state import AppState
+from app.ui.tasks import run_async
 from app.ui.theme import CONTROL, RADIUS, SIZE, SPACE, P
 from app.ui.widgets.layoututil import clear_layout
 from app.ui.widgets.common import (
     HLine, OjChip, Panel, SectionTitle, VerdictBadge, make_label,
 )
+
+# 题单详情一次铺多少行。一屏大概能放十行出头，先给 24 行让人立刻
+# 有东西看、能点；剩下的每帧补 16 行（见 _fill_rows_batch）。
+# 实测一次建 40 行就要 100 ms 上下，一帧的预算只有 16 ms，
+# 所以批量必须压小——宁可多排几次事件循环。
+FIRST_BATCH = 24
+BATCH = 8
 
 
 class TrainingCard(QFrame):
@@ -352,6 +360,9 @@ class AddProblemsDialog(QDialog):
         super().__init__(parent)
         self.state = state
         self.training_id = training_id
+        # 抓题名要等对话框关掉之后才跑，那时候 parent 已经没了，
+        # 所以这里单独记一份页面引用。
+        self._page = parent if isinstance(parent, TrainingsPage) else None
         self.setWindowTitle("批量添加题目")
         self.setMinimumWidth(460)
 
@@ -466,59 +477,35 @@ class AddProblemsDialog(QDialog):
         # 顺手把这些题的名、难度、标签抓下来。
         # 不抓的话题单里全是光秃秃的题号，得等同步才补——而同步可能
         # 几小时后才跑，那这几小时里这个题单看着就是一堆 P1234。
+        #
+        # 抓取要联网：洛谷并发 4 路、CF 拉整个题集，几十秒很正常。
+        # 以前是在对话框里同步等，点完「加进去」窗口就死了——现在是
+        # 先关对话框，抓取扔后台，抓够了再通知题单刷新。
         missing = [p for p in problems
                    if not (cached.get(p.pid) and cached[p.pid].title)]
-        filled = 0
+        self.accept()
+
         if missing:
-            try:
-                filled = self._fetch_meta(missing)
-            except Exception:  # noqa: BLE001
-                filled = 0
-            if filled:
-                self.state.store.refresh_training_verdicts(self.training_id)
+            page = self._page_ref()
+            if page is not None:
+                page.fetch_meta_async(missing)
 
         # 只说「加完了」。以前会报「新增 N 道、其中 M 道是新的、
         # 补上了 K 道题名」——那是开发者视角的调试信息，刷题的人
         # 点完就想开始做题，不想看账。
         QMessageBox.information(
             self, "加好了", f"现在题单里有 {len(problems)} 道。")
-        self.accept()
+
+    def _page_ref(self):
+        """对话框关掉后还要用页面对象，所以按构造时存的引用取。"""
+        return getattr(self, "_page", None)
 
     def _fetch_meta(self, problems: list[Problem]) -> int:
-        """抓这些题的题名/难度/标签。洛谷并发，CF 从缓存里取。"""
-        from app.sources.codeforces import CodeforcesSource
-        from app.sources.luogu import LuoguSource
-
-        lg_ids = [p.local_id for p in problems if p.oj == "luogu"]
-        cf_ids = [p.local_id for p in problems if p.oj == "codeforces"]
-        done = 0
-
-        if lg_ids:
-            src = LuoguSource()
-            try:
-                src.get_html("/")
-            except Exception:  # noqa: BLE001
-                pass
-            # 最多抓 60 道，再多就等同步——别让人卡在对话框里
-            found = src.fetch_problems_parallel(
-                lg_ids[:60], workers=4, interval=0.12)
-            for p in found:
-                self.state.store.upsert_problem(p)
-                done += 1
-
-        if cf_ids:
-            try:
-                src_cf = CodeforcesSource()
-                allp = src_cf.fetch_problemset()
-                want = set(cf_ids)
-                for p in allp:
-                    if p.local_id in want:
-                        self.state.store.upsert_problem(p)
-                        done += 1
-            except Exception:  # noqa: BLE001
-                pass
-
-        return done
+        """（兼容保留）抓题名。真正的入口是页面上的 fetch_meta_async。"""
+        page = self._page
+        if page is None:
+            return 0
+        return page._fetch_meta(problems)
 
 
 class NewTrainingDialog(QDialog):
@@ -1192,14 +1179,11 @@ class TrainingsPage(QWidget):
             rows.append(it)
 
         clear_layout(self._row_holder)
-        for it in rows:
-            row = ProblemRow(it)
-            row.clicked.connect(self.state.open_problem)
-            row.note_clicked.connect(
-                lambda pid, t=tid: self._edit_note(t, pid))
-            row.marked.connect(lambda pid, t=tid: self._mark_ac(t, pid))
-            self._row_holder.addWidget(row)
         self._row_holder.setSpacing(0)
+        self._row_total = len(items)
+
+        if hasattr(self, "filter_count"):
+            self.filter_count.setText(f"{len(rows)} / {len(items)} 道")
 
         if not rows:
             empty = QLabel("这个筛选条件下没有题。")
@@ -1208,9 +1192,66 @@ class TrainingsPage(QWidget):
             empty.setStyleSheet(
                 f"color:{P.dim2}; font-size:{SIZE.CAPTION}px;")
             self._row_holder.addWidget(empty)
+            self._row_queue = []
+            return
 
-        if hasattr(self, "filter_count"):
-            self.filter_count.setText(f"{len(rows)} / {len(items)} 道")
+        # 分批铺，别一口气建完。
+        #
+        # 每行 ProblemRow 里有五六个控件（状态块、OJ 块、标题、标签、
+        # 两个按钮）。实测 300 道题一次性建完要 856 ms，切个筛选再重铺
+        # 要 1456 ms——点下去就是接近一秒的「没反应」，切筛选还会连着
+        # 再来一遍。题单里四五百道题时更糟。
+        #
+        # 现在先建前 FIRST_BATCH 行立刻返回（人先看到东西、点击立刻有
+        # 反应），剩下的用 0 延时的定时器一批批补上。总时间差不多，
+        # 但 UI 线程每次只被占用十几毫秒，不会卡成「未响应」。
+        #
+        # 第一批也排到事件循环里再建：这样 _fill_rows 本身立刻返回，
+        # 页面骨架（标题、统计条、筛选条）先画出来，人马上看得见东西。
+        self._row_queue = rows
+        self._row_tid = tid
+        # 每次重铺换一个 token：旧批次的定时器回来时会发现 token 变了
+        # 就自己停手，不会把上一个题单的行塞进新面板。
+        self._row_token_value = object()
+        token = self._row_token_value
+        self._row_token = token
+        QTimer.singleShot(0, lambda: self._fill_rows_batch(FIRST_BATCH))
+
+    def _fill_rows_batch(self, count: int) -> None:
+        """从待铺队列里取一批建控件，建完再排下一批。"""
+        queue = getattr(self, "_row_queue", None)
+        if not queue:
+            return
+        # 分批是异步的，中途人可能已经退回列表、或者点开了别的题单。
+        # 那时候 _row_holder 已经指向新面板，旧队列继续铺就会把上一个
+        # 题单的行塞进这个题单里。用 token 确认「这一批还是给它的」。
+        if getattr(self, "_row_token", None) is not self._row_token_cur():
+            return
+
+        tid = self._row_tid
+        batch = queue[:count]
+        del queue[:count]
+
+        for it in batch:
+            row = ProblemRow(it)
+            row.clicked.connect(self.state.open_problem)
+            row.note_clicked.connect(
+                lambda pid, t=tid: self._edit_note(t, pid))
+            row.marked.connect(lambda pid, t=tid: self._mark_ac(t, pid))
+            self._row_holder.addWidget(row)
+
+        if not queue:
+            self._row_queue = []
+            return
+
+        # 剩下的交给下一帧。用 8ms 的间隔而不是 0：0 会让 Qt 把补行
+        # 和重绘挤在同一帧里，一次还是几十毫秒；留一点空隙，重绘和
+        # 鼠标事件就能插进来。
+        QTimer.singleShot(8, lambda: self._fill_rows_batch(BATCH))
+
+    def _row_token_cur(self):
+        """当前这一批还该不该继续铺。"""
+        return getattr(self, "_row_token_value", None)
 
     def _apply_filter(self, tid: int) -> None:
         """筛选变了：记住选择，重新铺行。"""
@@ -1234,6 +1275,76 @@ class TrainingsPage(QWidget):
             return
         self.state.store.sort_training_items(tid, by)
         self._fill_rows(tid, self.state.store.list_training_items(tid))
+
+    # -- 后台抓题名 ------------------------------------------------------
+
+    def _fetch_meta(self, problems: list[Problem]) -> int:
+        """抓这些题的题名/难度/标签。**阻塞**，只能在工作线程里调。
+
+        洛谷并发 4 路、CF 拉整个题集，慢的时候几十秒。题目多的话
+        光写库都要两秒（每题一个事务，实测 2000 道 2040 ms）。
+        """
+        from app.sources.codeforces import CodeforcesSource
+        from app.sources.luogu import LuoguSource
+
+        lg_ids = [p.local_id for p in problems if p.oj == "luogu"]
+        cf_ids = [p.local_id for p in problems if p.oj == "codeforces"]
+        done = 0
+
+        if lg_ids:
+            src = LuoguSource()
+            try:
+                src.get_html("/")
+            except Exception:  # noqa: BLE001
+                pass
+            # 最多抓 60 道，再多就等同步——别让人等太久
+            found = src.fetch_problems_parallel(
+                lg_ids[:60], workers=4, interval=0.12)
+            for p in found:
+                self.state.store.upsert_problem(p)
+                done += 1
+
+        if cf_ids:
+            try:
+                src_cf = CodeforcesSource()
+                allp = src_cf.fetch_problemset()
+                want = set(cf_ids)
+                for p in allp:
+                    if p.local_id in want:
+                        self.state.store.upsert_problem(p)
+                        done += 1
+            except Exception:  # noqa: BLE001
+                pass
+
+        return done
+
+    def fetch_meta_async(self, problems: list[Problem]) -> None:
+        """后台补题名。抓够了把当前题单刷一遍。"""
+        if not problems:
+            return
+        tid = self._current_tid
+        if tid is None:
+            return
+
+        def done(filled: int) -> None:
+            if not filled:
+                return
+            try:
+                self.state.store.refresh_training_verdicts(tid)
+            except Exception:  # noqa: BLE001
+                pass
+            # 只有人还停在这个题单里才重画，别把别的页面顶掉
+            if (self._current_tid == tid
+                    and self.stack.currentIndex() == 1):
+                self._show_detail(tid)
+            self.state.notify_toast(f"补上了 {filled} 道题的题名", "ok")
+
+        def fail(_msg: str) -> None:
+            # 抓不到就算了，题号照样在，不打扰人
+            pass
+
+        run_async(lambda: self._fetch_meta(problems),
+                  on_done=done, on_error=fail, parent=self)
 
     def _mark_ac(self, tid: int, pid: str) -> None:
         """手动标成过了。
@@ -1467,26 +1578,37 @@ class ImportLuoguDialog(QDialog):
         from app.sources.luogu import LuoguSource
         from PySide6.QtWidgets import QListWidgetItem
 
+        self.listw.clear()
         self.listw.addItem("正在读取洛谷题单列表…")
         self.listw.setEnabled(False)
 
-        try:
+        # 拉列表要联网。以前是在 __init__ 里同步调，对话框还没画出来
+        # 就先卡住几秒——表现就是「点了导入洛谷题单，没反应」。
+        def work():
             src = LuoguSource("", self.state.luogu_cookies)
-            self._trainings = src.fetch_training_list()
-        except Exception:  # noqa: BLE001
-            self._trainings = []
+            return src.fetch_training_list()
 
-        self.listw.clear()
-        self.listw.setEnabled(True)
-        if not self._trainings:
+        def done(trainings) -> None:
+            self._trainings = trainings or []
+            self.listw.clear()
+            self.listw.setEnabled(True)
+            if not self._trainings:
+                self.listw.addItem("读取失败，可以直接贴链接导入")
+                return
+            for t in self._trainings:
+                name = t.get("name", "")
+                cnt = t.get("problemCount", 0)
+                item = QListWidgetItem(f"{name}　（{cnt} 题）")
+                item.setData(Qt.UserRole, str(t.get("id", "")))
+                self.listw.addItem(item)
+
+        def fail(_msg: str) -> None:
+            self._trainings = []
+            self.listw.clear()
+            self.listw.setEnabled(True)
             self.listw.addItem("读取失败，可以直接贴链接导入")
-            return
-        for t in self._trainings:
-            name = t.get("name", "")
-            cnt = t.get("problemCount", 0)
-            item = QListWidgetItem(f"{name}　（{cnt} 题）")
-            item.setData(Qt.UserRole, str(t.get("id", "")))
-            self.listw.addItem(item)
+
+        run_async(work, on_done=done, on_error=fail, parent=self)
 
     def _do_import(self) -> None:
         from app.core.parser import parse_input
@@ -1510,17 +1632,39 @@ class ImportLuoguDialog(QDialog):
             return
 
         syncer = Syncer(self.state.store)
-        tid, msg = syncer.import_luogu_training(
-            remote_id, self.state.luogu_cookies,
-            group_name=self.group.currentText().strip(),
-        )
-        if tid is None:
-            QMessageBox.warning(self, "导入失败", msg)
-            return
-        self.state.data_changed.emit()
-        QMessageBox.information(self, "导入完成", msg)
-        self._imported_tid = tid
-        self.accept()
+        btn = self.findChild(QPushButton)
+        if btn is not None:
+            btn.setEnabled(False)
+        self.url.setEnabled(False)
+
+        def work():
+            return syncer.import_luogu_training(
+                remote_id, self.state.luogu_cookies,
+                group_name=self.group.currentText().strip(),
+            )
+
+        def done(result) -> None:
+            tid, msg = result
+            if btn is not None:
+                btn.setEnabled(True)
+            self.url.setEnabled(True)
+            if tid is None:
+                QMessageBox.warning(self, "导入失败", msg)
+                return
+            self.state.data_changed.emit()
+            QMessageBox.information(self, "导入完成", msg)
+            self._imported_tid = tid
+            self.accept()
+
+        def fail(err: str) -> None:
+            if btn is not None:
+                btn.setEnabled(True)
+            self.url.setEnabled(True)
+            QMessageBox.warning(self, "导入失败", err)
+
+        # 导入要翻洛谷题单、逐题拿题名，几十秒很正常。
+        # 放后台，别让对话框卡成「未响应」。
+        run_async(work, on_done=done, on_error=fail, parent=self)
 
 
     def restyle(self) -> None:

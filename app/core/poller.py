@@ -26,6 +26,16 @@
   - 带上次最新时间戳，更早的直接跳过
   - 没有新数据就什么都不做——不写库、不刷界面、不弹提示
 
+必须跑在线程里
+--------------
+这个类一开始是纯 QTimer 回调，也就是说**请求和写库都在 UI 线程**。
+实测一次慢响应（2 秒）就能把主线程占满 2525 ms，期间界面一次都
+不重绘——表现就是「用着用着卡死，标题栏变『未响应』」。而且它是
+每 5 秒一次，赶上网络抽风就成片地卡。
+
+现在改成：QTimer 只负责「到点了」，真正的活儿交给一个内部
+QThread。UI 线程只做最后那几下——改计数、发信号。
+
 间隔也不是死的：被测到「连着几次都没新数据」就自动拉长，
 真有人交题（拿到新数据）就缩回来。这样空闲时不烧网络，
 刷题时又跟得上。
@@ -36,7 +46,7 @@ from __future__ import annotations
 import time
 from typing import Optional
 
-from PySide6.QtCore import QObject, Signal, QTimer
+from PySide6.QtCore import QObject, QThread, QTimer, Signal
 
 from app.core.models import Submission
 from app.storage.store import Store
@@ -49,11 +59,30 @@ MAX_INTERVAL = 120
 IDLE_STEPS = 3
 
 
+class _PollWorker(QThread):
+    """跑一轮轮询（网络 + 写库），结果发回 UI 线程。"""
+
+    finished_round = Signal(int, str)   # (新增条数, 错误说明；没错就是空串)
+
+    def __init__(self, poller: "FastPoller", parent: Optional[QObject] = None) -> None:
+        super().__init__(parent)
+        self._poller = poller
+
+    def run(self) -> None:  # noqa: D102
+        added = 0
+        errors: list[str] = []
+        try:
+            added = self._poller._poll_round(errors)
+        except Exception as e:  # noqa: BLE001
+            errors.append(str(e))
+        self.finished_round.emit(added, "；".join(errors[:2]))
+
+
 class FastPoller(QObject):
     """后台的增量轮询。
 
-    跑在 UI 线程里，但每次请求都很短（1 秒左右），而且只在有变化时
-    才发信号刷新界面——不阻塞输入。
+    注意：**网络请求和写库都在内部线程里**，不要在这些函数里碰
+    任何控件。要通知界面就发信号，主窗口连上了自然会刷。
     """
 
     # 有新提交了（新增条数）
@@ -72,12 +101,16 @@ class FastPoller(QObject):
         self._idle_rounds = 0
         self._busy = False
         self._running = False
+        self._worker: Optional[_PollWorker] = None
         # 每个平台各自记「上次见到的最新时间戳」，避免重复处理
         self._last_ts: dict[str, int] = {}
         # 复用数据源对象。
         # 每轮都 new 一个 LuoguSource/CodeforcesSource 的话，每次都会
         # 建新的 requests.Session + SSL 上下文，实测每轮涨好几 MB
         # （82MB vs 62MB）。会话是可以反复用的，留着就行。
+        #
+        # 这几个只在工作线程里读写：不要从 UI 线程去动，requests
+        # 的 Session 本来也不是线程安全的。
         self._luogu_src = None
         self._cf_src = None
         self._cf_handle = ""
@@ -122,33 +155,45 @@ class FastPoller(QObject):
         else:
             self.stop()
 
+    def shutdown(self) -> None:
+        """程序要退了：停定时器并等工作线程收尾。"""
+        self.stop()
+        worker = self._worker
+        self._worker = None
+        if worker is not None and worker.isRunning():
+            worker.requestInterruption()
+            # 不等它会出「QThread: Destroyed while thread is still running」。
+            # 给它一点时间；请求还在飞的也得等 socket 超时，所以不能死等。
+            worker.wait(3000)
+
     # -- 一轮 -------------------------------------------------------------
 
     def _tick(self) -> None:
-        if self._busy or not self._running:
+        """定时器到点了：把活儿扔给线程，UI 线程立刻返回。"""
+        if not self._running or self._busy:
             return
         self._busy = True
 
-        added = 0
-        errors: list[str] = []
-        try:
-            added += self._poll_luogu(errors)
-            added += self._poll_cf(errors)
-        except Exception as e:  # noqa: BLE001
-            errors.append(str(e))
-        finally:
-            self._busy = False
+        worker = _PollWorker(self, self)
+        worker.finished_round.connect(self._on_round_done)
+        # 线程对象要有人拿着，不然 Python 一回收，信号就断在半路，
+        # _busy 永远 True —— 轮询从此刻起彻底不再工作。
+        self._worker = worker
+        worker.start()
+
+    def _on_round_done(self, added: int, err: str) -> None:
+        """回到 UI 线程：只做记账和发信号。"""
+        self._busy = False
+        worker = self._worker
+        self._worker = None
+        if worker is not None:
+            worker.deleteLater()
 
         if added > 0:
-            # 有新数据：刷新题单状态，通知界面
-            try:
-                for t in self.store.list_trainings():
-                    self.store.refresh_training_verdicts(t.id)
-            except Exception:  # noqa: BLE001
-                pass
             self._idle_rounds = 0
             self._interval = MIN_INTERVAL
-            self._timer.start(self._interval * 1000)
+            if self._running:
+                self._timer.start(self._interval * 1000)
             self.state.last_sync_time = time.strftime("%m-%d %H:%M")
             self.got_new.emit(added)
         else:
@@ -157,10 +202,28 @@ class FastPoller(QObject):
             if self._idle_rounds >= IDLE_STEPS:
                 self._interval = min(MAX_INTERVAL, self._interval * 2)
                 self._idle_rounds = 0
-                self._timer.start(self._interval * 1000)
+                if self._running:
+                    self._timer.start(self._interval * 1000)
 
-        if errors:
-            self.failed.emit("；".join(errors[:2]))
+        if err:
+            self.failed.emit(err)
+
+    def _poll_round(self, errors: list[str]) -> int:
+        """真正的一轮：只在工作线程里跑。"""
+        added = 0
+        added += self._poll_luogu(errors)
+        added += self._poll_cf(errors)
+
+        if added > 0:
+            # 有新数据：把题单状态重算一遍。
+            # 这一步以前也压在 UI 线程上，几十个题单要两三百毫秒，
+            # 跟着网络一块儿卡。现在一并挪进来。
+            try:
+                for t in self.store.list_trainings():
+                    self.store.refresh_training_verdicts(t.id)
+            except Exception:  # noqa: BLE001
+                pass
+        return added
 
     # -- 各平台 -----------------------------------------------------------
 

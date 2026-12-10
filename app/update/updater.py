@@ -107,7 +107,9 @@ class Updater:
             return
         self._verify_checked = True
         try:
-            self.session.get(f"{cfg.GITHUB_API}/", timeout=8)
+            # 连接 5 秒、读取 8 秒。原来是一个 timeout=8 统管两件事，
+            # 而且这一步在「检查更新」的最前面，失败前要先静等 8 秒。
+            self.session.get(f"{cfg.GITHUB_API}/", timeout=(5, 8))
         except requests.exceptions.SSLError:
             import urllib3
 
@@ -122,7 +124,8 @@ class Updater:
         """返回最新版本信息。没网或没发布时返回 None。"""
         self._ensure_verify()
         try:
-            r = self.session.get(API_LATEST, timeout=15)
+            # 同样是「连接 / 读取」分开。检查更新不该让人等十几秒。
+            r = self.session.get(API_LATEST, timeout=(5, 10))
             if r.status_code == 404:
                 return None
             r.raise_for_status()
@@ -193,7 +196,8 @@ class Updater:
         dest_dir.mkdir(parents=True, exist_ok=True)
         target = dest_dir / (info.asset_name or "update.zip")
 
-        with self.session.get(info.asset_url, stream=True, timeout=60) as r:
+        with self.session.get(info.asset_url, stream=True,
+                              timeout=(8, 30)) as r:
             r.raise_for_status()
             total = int(r.headers.get("Content-Length", info.asset_size or 0))
             done = 0

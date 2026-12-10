@@ -29,6 +29,23 @@ UA = (
 DEFAULT_TIMEOUT = 25
 MAX_RETRY = 3
 
+# 连接（握手）和读取（等数据）分开给超时。
+#
+# 以前只给一个 timeout=25，requests 会把它同时当成连接和读取超时，
+# 而且**每次读取都会重新计时**：服务器一点一点往外吐数据的话，一次
+# 请求能拖到几十秒。再叠加 MAX_RETRY=3 和退避 1.2s / 2.4s，
+# 最坏情况单个请求 25*3 + 3.6 ≈ 78 秒。
+#
+# 落到界面上就是「点了按钮，几十秒没反应」。现在连接给 8 秒（连不上
+# 就该早点认），读取给 20 秒（正常响应远用不了）。
+CONNECT_TIMEOUT = 8
+READ_TIMEOUT = 20
+TIMEOUT = (CONNECT_TIMEOUT, READ_TIMEOUT)
+
+# 重试之间等多久（秒，按次数线性递增）。
+# 原来是 1.2 / 2.4，三次失败加起来光等待就 3.6 秒。
+RETRY_BACKOFF = 0.6
+
 
 def make_session(extra_headers: Optional[dict[str, str]] = None) -> requests.Session:
     """造一个会话。
@@ -58,7 +75,7 @@ def get_json(
     session: requests.Session,
     url: str,
     params: Optional[dict[str, Any]] = None,
-    timeout: int = DEFAULT_TIMEOUT,
+    timeout: Any = TIMEOUT,
 ) -> Any:
     """GET 一个 JSON，带重试。
 
@@ -75,7 +92,7 @@ def get_json(
         except Exception as e:  # noqa: BLE001
             last = e
             if attempt < MAX_RETRY - 1:
-                time.sleep(1.2 * (attempt + 1))
+                time.sleep(RETRY_BACKOFF * (attempt + 1))
     raise RuntimeError(f"请求失败 {url}: {last}")
 
 
@@ -83,7 +100,7 @@ def get_text(
     session: requests.Session,
     url: str,
     params: Optional[dict[str, Any]] = None,
-    timeout: int = DEFAULT_TIMEOUT,
+    timeout: Any = TIMEOUT,
 ) -> str:
     last: Optional[Exception] = None
     for attempt in range(MAX_RETRY):
@@ -95,5 +112,5 @@ def get_text(
         except Exception as e:  # noqa: BLE001
             last = e
             if attempt < MAX_RETRY - 1:
-                time.sleep(1.2 * (attempt + 1))
+                time.sleep(RETRY_BACKOFF * (attempt + 1))
     raise RuntimeError(f"请求失败 {url}: {last}")

@@ -26,7 +26,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QMessageBox, QPushButton, QScrollArea, QSlider, QVBoxLayout, QWidget,
@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 
 from app import config as cfg
 from app.ui.state import AppState
+from app.ui.tasks import run_async
 from app.ui.theme import CONTROL, RADIUS, SIZE, SPACE, P
 from app.ui.widgets.layoututil import clear_layout
 
@@ -221,6 +222,7 @@ class SettingsPage(QWidget):
         row.right.addWidget(btn)
 
         btn_test = QPushButton("验证")
+        self.btn_test_cf = btn_test
         btn_test.clicked.connect(self._test_cf)
         row.right.addWidget(btn_test)
 
@@ -440,11 +442,22 @@ class SettingsPage(QWidget):
             f"认出了 {describe(cookies)}，正在验证…")
         self.cookie_hint.setStyleSheet(
             f"color:{P.accent}; font-size:{SIZE.MICRO}px;")
-        from PySide6.QtWidgets import QApplication
+        self.btn_apply_cookie.setEnabled(False)
 
-        QApplication.processEvents()
+        # 验证要打一次洛谷。以前这里用 QApplication.processEvents()
+        # 硬顶一下再同步等——processEvents 只是把队列里的东西跑一遍，
+        # 请求本身照样占着 UI 线程，网络一慢界面就定住。
+        # 现在整个扔后台，回来再改界面。
+        run_async(
+            self.state.verify_luogu,
+            on_done=self._on_cookie_verified,
+            on_error=self._on_cookie_verify_failed,
+            parent=self,
+        )
 
-        ok, vmsg = self.state.verify_luogu()
+    def _on_cookie_verified(self, result) -> None:
+        self.btn_apply_cookie.setEnabled(True)
+        ok, vmsg = result
         self.luogu_uid.setText(self.state.luogu_uid)
 
         if ok:
@@ -454,12 +467,19 @@ class SettingsPage(QWidget):
             self.cookie_input.clear()
         else:
             self.cookie_hint.setText(
-                f"{msg}验证没过：{vmsg}。\n"
+                f"验证没过：{vmsg}。\n"
                 f"如果浏览器里明明是登录状态，八成是复制完放太久了——"
                 f"洛谷的 __client_id 会轮换。重新复制一次，**别停**，"
                 f"直接粘过来。")
             self.cookie_hint.setStyleSheet(
                 f"color:{P.bad}; font-size:{SIZE.MICRO}px;")
+        self._refresh_luogu_status()
+
+    def _on_cookie_verify_failed(self, msg: str) -> None:
+        self.btn_apply_cookie.setEnabled(True)
+        self.cookie_hint.setText(f"验证时出错了：{msg}")
+        self.cookie_hint.setStyleSheet(
+            f"color:{P.bad}; font-size:{SIZE.MICRO}px;")
         self._refresh_luogu_status()
 
     # -- 同步 ------------------------------------------------------------
@@ -619,14 +639,30 @@ class SettingsPage(QWidget):
         if not handle:
             QMessageBox.information(self, "先填用户名", "CF 用户名是空的。")
             return
-        src = CodeforcesSource(handle)
-        err = src.check_handle()
-        if err:
-            QMessageBox.warning(self, "验证没通过", err)
-        else:
-            QMessageBox.information(
-                self, "验证通过", f"{handle} 这个用户在 CF 上存在。"
-            )
+        self.btn_test_cf.setEnabled(False)
+        self.btn_test_cf.setText("验证中…")
+
+        def work() -> str:
+            # 网络请求放后台线程。以前这里是同步调的，
+            # 赶上 CF 慢或者网络抽风，窗口就整个「未响应」。
+            return CodeforcesSource(handle).check_handle() or ""
+
+        def done(err: str) -> None:
+            self.btn_test_cf.setEnabled(True)
+            self.btn_test_cf.setText("验证")
+            if err:
+                QMessageBox.warning(self, "验证没通过", err)
+            else:
+                QMessageBox.information(
+                    self, "验证通过", f"{handle} 这个用户在 CF 上存在。"
+                )
+
+        def fail(msg: str) -> None:
+            self.btn_test_cf.setEnabled(True)
+            self.btn_test_cf.setText("验证")
+            QMessageBox.warning(self, "验证出错", msg)
+
+        run_async(work, on_done=done, on_error=fail, parent=self)
 
     # -- 洛谷回调 --------------------------------------------------------
 
@@ -698,38 +734,50 @@ class SettingsPage(QWidget):
             # 关键顺序：先拿这份 cookie 去验，验过了才写进设置。
             # 以前是先存后验，验不过就留下一个坏凭据，
             # 界面从此一直喊「凭据已失效」。
+            #
+            # 验证要打一次洛谷。以前是 processEvents() + 同步等，
+            # 内嵌浏览器刚登录完本来就忙，这一下常把界面顶死几秒。
+            # 现在扔后台，回来再决定存不存。
             self.luogu_status.setText("正在验证登录态…")
-            from PySide6.QtWidgets import QApplication
-
-            QApplication.processEvents()
-            ok, msg, src = self.state.verify_luogu_with(cookies, uid)
-
-            if ok:
-                self.state.commit_luogu(cookies, src)
-                self.state.set_luogu_verified(True)
-                self.client_id.setText(self.state.luogu_client_id)
-                self.c3vk.setText(self.state.luogu_c3vk)
-                if not self.state.luogu_uid:
-                    self.state.luogu_uid = src.last_uid or uid
-                self.luogu_uid.setText(self.state.luogu_uid)
-                self._refresh_luogu_status()
-                QMessageBox.information(
-                    self, "登录好了",
-                    f"洛谷登录态验证通过（{msg}）。可以点「同步数据」了。"
-                )
-                dlg.accept()
-            else:
-                # 没存，库里的还是原来那份
-                self._refresh_luogu_status()
-                QMessageBox.warning(
-                    self, "登录好像没成",
-                    f"拿到了登录信息，但洛谷那边不认：{msg}\n\n"
-                    f"这次没有保存，设置里还是原来那份凭据。"
-                    f"在窗口里再登一次试试。"
-                )
+            run_async(
+                lambda: self.state.verify_luogu_with(cookies, uid),
+                on_done=lambda r: self._finish_login(r, cookies, uid, dlg),
+                on_error=lambda m: self._finish_login(
+                    (False, f"验证时出错：{m}", None), cookies, uid, dlg),
+                parent=self,
+            )
 
         dlg.logged_in.connect(on_login)
         dlg.exec()
+
+    def _finish_login(self, result, cookies: dict[str, str], uid: str,
+                      dlg) -> None:
+        """登录验证回来了：过了才写进设置。"""
+        ok, msg, src = result
+
+        if ok:
+            self.state.commit_luogu(cookies, src)
+            self.state.set_luogu_verified(True)
+            self.client_id.setText(self.state.luogu_client_id)
+            self.c3vk.setText(self.state.luogu_c3vk)
+            if not self.state.luogu_uid:
+                self.state.luogu_uid = getattr(src, "last_uid", "") or uid
+            self.luogu_uid.setText(self.state.luogu_uid)
+            self._refresh_luogu_status()
+            QMessageBox.information(
+                self, "登录好了",
+                f"洛谷登录态验证通过（{msg}）。可以点「同步数据」了。"
+            )
+            dlg.accept()
+        else:
+            # 没存，库里的还是原来那份
+            self._refresh_luogu_status()
+            QMessageBox.warning(
+                self, "登录好像没成",
+                f"拿到了登录信息，但洛谷那边不认：{msg}\n\n"
+                f"这次没有保存，设置里还是原来那份凭据。"
+                f"在窗口里再登一次试试。"
+            )
 
     def _logout_luogu(self) -> None:
         self.state.luogu_client_id = ""
@@ -743,27 +791,38 @@ class SettingsPage(QWidget):
         self._refresh_luogu_status()
 
     def _verify_luogu(self) -> None:
-        """真的去洛谷试一次。"""
+        """真的去洛谷试一次。走后台，别把界面顶住。"""
         self.cookie_hint.setText("正在验证…")
         self.cookie_hint.setStyleSheet(
             f"color:{P.accent}; font-size:{SIZE.MICRO}px;")
-        from PySide6.QtWidgets import QApplication
+        self.btn_luogu_verify.setEnabled(False)
+        self.btn_luogu_verify.setText("验证中…")
 
-        QApplication.processEvents()
+        def done(result) -> None:
+            self.btn_luogu_verify.setText("验证一下")
+            ok, msg = result
+            self.luogu_uid.setText(self.state.luogu_uid)
+            self._refresh_luogu_status()
 
-        ok, msg = self.state.verify_luogu()
-        self.luogu_uid.setText(self.state.luogu_uid)
-        self._refresh_luogu_status()
+            if ok:
+                self.cookie_hint.setText(f"能用（{msg}）。")
+                self.cookie_hint.setStyleSheet(
+                    f"color:{P.ok}; font-size:{SIZE.MICRO}px;")
+            else:
+                self.cookie_hint.setText(
+                    f"没过：{msg}。重新粘一次 cookie 试试。")
+                self.cookie_hint.setStyleSheet(
+                    f"color:{P.bad}; font-size:{SIZE.MICRO}px;")
 
-        if ok:
-            self.cookie_hint.setText(f"能用（{msg}）。")
-            self.cookie_hint.setStyleSheet(
-                f"color:{P.ok}; font-size:{SIZE.MICRO}px;")
-        else:
-            self.cookie_hint.setText(
-                f"没过：{msg}。重新粘一次 cookie 试试。")
+        def fail(msg: str) -> None:
+            self.btn_luogu_verify.setText("验证一下")
+            self._refresh_luogu_status()
+            self.cookie_hint.setText(f"验证时出错了：{msg}")
             self.cookie_hint.setStyleSheet(
                 f"color:{P.bad}; font-size:{SIZE.MICRO}px;")
+
+        run_async(self.state.verify_luogu, on_done=done,
+                  on_error=fail, parent=self)
 
     # -- 同步回调 --------------------------------------------------------
 
@@ -799,6 +858,7 @@ class SettingsPage(QWidget):
         from app.update.updater import Updater
 
         self.btn_check.setEnabled(False)
+        self.btn_check.setText("检查中…")
         self.update_status.setText("正在检查…")
         self.update_status.setStyleSheet(
             f"color:{P.dim}; font-size:11.5px; background:transparent;"
@@ -807,10 +867,26 @@ class SettingsPage(QWidget):
         self._updater = Updater(cfg.VERSION)
         self._update_worker = UpdateCheckWorker(self._updater)
         self._update_worker.result.connect(self._on_update_checked)
+        # 线程对象必须有人一直拿着。以前只存 self._update_worker，
+        # 下次再点「检查更新」就把它覆盖掉；正在跑的那个被 Python
+        # 回收后信号断在半路，按钮就永远停在「检查中…」——看着像卡死。
+        self._update_worker.finished.connect(self._update_check_cleanup)
         self._update_worker.start()
+
+    def _update_check_cleanup(self) -> None:
+        worker = getattr(self, "_update_worker", None)
+        if worker is not None:
+            worker.deleteLater()
+        # 兜底：万一 result 没到（线程里异常退出），按钮不能一直废着
+        if not self.btn_check.isEnabled():
+            self.btn_check.setEnabled(True)
+            self.btn_check.setText("检查更新")
+            if self.update_status.text() == "正在检查…":
+                self.update_status.setText("检查没有结果，再点一次试试")
 
     def _on_update_checked(self, info) -> None:
         self.btn_check.setEnabled(True)
+        self.btn_check.setText("检查更新")
         if info is None:
             self.update_status.setText("检查失败：连不上 GitHub，或仓库还没发布版本")
             self.update_status.setStyleSheet(
@@ -854,37 +930,61 @@ class SettingsPage(QWidget):
         dlg.setWindowTitle("更新")
         dlg.setWindowModality(Qt.WindowModal)
         dlg.setMinimumDuration(0)
+        dlg.setValue(0)
+
+        state = {"cancelled": False}
 
         def on_progress(done: int, total: int, _text: str) -> None:
-            if total > 0:
-                dlg.setValue(int(done / total * 100))
-                dlg.setLabelText(
-                    f"正在下载更新… {done / 1048576:.1f} / {total / 1048576:.1f} MB"
-                )
-            else:
-                dlg.setValue(0)
-                dlg.setLabelText(f"正在下载更新… {done / 1048576:.1f} MB")
+            # 这个回调在后台线程里被调。往控件上设值必须回 UI 线程，
+            # 否则 Qt 会警告甚至崩。用 QTimer.singleShot(0) 排过去。
+            def apply() -> None:
+                if state["cancelled"]:
+                    return
+                if total > 0:
+                    dlg.setValue(int(done / total * 100))
+                    dlg.setLabelText(
+                        f"正在下载更新… {done / 1048576:.1f} / {total / 1048576:.1f} MB"
+                    )
+                else:
+                    dlg.setValue(0)
+                    dlg.setLabelText(f"正在下载更新… {done / 1048576:.1f} MB")
 
-        try:
-            path = updater.download(info, progress=on_progress)
-        except Exception as e:  # noqa: BLE001
+            QTimer.singleShot(0, apply)
+
+        def on_cancel() -> None:
+            state["cancelled"] = True
+            dlg.setLabelText("正在取消…")
+
+        dlg.canceled.connect(on_cancel)
+
+        # 下载必须后台：以前这里是同步 download()，进度条一动不动地
+        # 挂在那儿几十兆——界面其实是死的，看着就像卡住了。
+        def work():
+            return updater.download(info, progress=on_progress)
+
+        def done(path) -> None:
             dlg.close()
-            QMessageBox.warning(self, "下载失败", str(e))
-            return
-        dlg.close()
+            if state["cancelled"]:
+                return
+            try:
+                updater.install(path)
+            except Exception as e:  # noqa: BLE001
+                QMessageBox.warning(self, "安装失败", str(e))
+                return
 
-        try:
-            updater.install(path)
-        except Exception as e:  # noqa: BLE001
-            QMessageBox.warning(self, "安装失败", str(e))
-            return
+            r = QMessageBox.question(
+                self, "准备重启",
+                "更新已经准备好了。点「是」关掉程序，它会自动替换并重新打开。",
+            )
+            if r == QMessageBox.Yes:
+                QApplication.quit()
 
-        r = QMessageBox.question(
-            self, "准备重启",
-            "更新已经准备好了。点「是」关掉程序，它会自动替换并重新打开。",
-        )
-        if r == QMessageBox.Yes:
-            QApplication.quit()
+        def fail(msg: str) -> None:
+            dlg.close()
+            if not state["cancelled"]:
+                QMessageBox.warning(self, "下载失败", msg)
+
+        run_async(work, on_done=done, on_error=fail, parent=self)
 
     # -- 杀软 ------------------------------------------------------------
 
@@ -897,6 +997,7 @@ class SettingsPage(QWidget):
 
         row = SettingRow("检查与加白", "能自动加的会直接加，加不了的给你步骤")
         btn = QPushButton("检测并处理")
+        self.btn_av = btn
         btn.setObjectName("primary")
         btn.clicked.connect(self._handle_antivirus)
         row.right.addWidget(btn)
@@ -914,29 +1015,41 @@ class SettingsPage(QWidget):
         return card
 
     def _handle_antivirus(self) -> None:
-        from PySide6.QtWidgets import QApplication
-
         from app.core.antivirus import build_report
 
         self.av_result.setText("正在检测…")
         self.av_result.setVisible(True)
-        QApplication.processEvents()
-
-        report = build_report()
-        self.av_result.setText(report)
         self.av_result.setStyleSheet(
-            f"color:{P.txt}; font-size:11px; line-height:170%;"
+            f"color:{P.dim}; font-size:11px; line-height:170%;"
         )
+        self.btn_av.setEnabled(False)
+        self.btn_av.setText("检测中…")
 
-        # 顺手把程序目录复制到剪贴板，方便用户粘贴到火绒里
-        try:
-            from PySide6.QtWidgets import QApplication as QA
+        def done(report: str) -> None:
+            self.btn_av.setEnabled(True)
+            self.btn_av.setText("检测并处理")
+            self.av_result.setText(report)
+            self.av_result.setStyleSheet(
+                f"color:{P.txt}; font-size:11px; line-height:170%;"
+            )
+            # 顺手把程序目录复制到剪贴板，方便用户粘贴到火绒里
+            try:
+                from PySide6.QtWidgets import QApplication as QA
 
-            from app.core.antivirus import app_dir
+                from app.core.antivirus import app_dir
 
-            QA.clipboard().setText(str(app_dir()))
-        except Exception:  # noqa: BLE001
-            pass
+                QA.clipboard().setText(str(app_dir()))
+            except Exception:  # noqa: BLE001
+                pass
+
+        def fail(msg: str) -> None:
+            self.btn_av.setEnabled(True)
+            self.btn_av.setText("检测并处理")
+            self.av_result.setText(f"检测失败：{msg}")
+
+        # build_report 会跑 tasklist、逐个扫杀软安装目录，
+        # 慢的时候能到几秒。放后台，别让界面跟着等。
+        run_async(build_report, on_done=done, on_error=fail, parent=self)
 
     # -- 数据回调 --------------------------------------------------------
 

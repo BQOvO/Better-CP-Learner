@@ -838,7 +838,11 @@ class MainWindow(QMainWindow):
             self.poller.start()
 
     def _on_poll_new(self, added: int) -> None:
-        """轮询拿到新提交了。"""
+        """轮询拿到新提交了。
+
+        现在轮询跑在工作线程里，这个槽一定在 UI 线程执行（信号调度的
+        结果），所以这里可以放心刷界面。
+        """
         self.refresh_header()
         page = self.stack.currentWidget()
         if hasattr(page, "refresh"):
@@ -880,6 +884,15 @@ class MainWindow(QMainWindow):
 
     def _quit_app(self) -> None:
         from PySide6.QtWidgets import QApplication
+
+        # 轮询现在有自己的工作线程。不先把它停掉，窗口一销毁就会报
+        # 「QThread: Destroyed while thread is still running」然后崩溃。
+        poller = getattr(self, "poller", None)
+        if poller is not None:
+            try:
+                poller.shutdown()
+            except Exception:  # noqa: BLE001
+                pass
 
         if getattr(self, "tray", None):
             self.tray.hide()
