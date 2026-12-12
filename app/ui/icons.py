@@ -144,6 +144,80 @@ def _draw_h(p: QPainter, c: QColor, n: int) -> None:
 def _draw_h1(p, c): _draw_h(p, c, 1)
 def _draw_h2(p, c): _draw_h(p, c, 2)
 def _draw_h3(p, c): _draw_h(p, c, 3)
+def _draw_h4(p, c): _draw_h(p, c, 4)
+def _draw_h5(p, c): _draw_h(p, c, 5)
+def _draw_h6(p, c): _draw_h(p, c, 6)
+
+
+def _draw_indent(p: QPainter, c: QColor) -> None:
+    """增加缩进：向右的箭头 + 左边两道竖线，代表「往里挪一层」。"""
+    p.setBrush(Qt.NoBrush)
+    p.setPen(_pen(c, 1.5, cap=Qt.RoundCap))
+    p.drawLine(QPointF(3.4, 4.4), QPointF(3.4, 13.6))
+    p.drawLine(QPointF(6.0, 4.4), QPointF(6.0, 13.6))
+    p.drawLine(QPointF(8.6, 9.0), QPointF(14.2, 9.0))
+    p.drawPolyline([QPointF(11.8, 6.4), QPointF(14.4, 9.0), QPointF(11.8, 11.6)])
+
+
+def _draw_outdent(p: QPainter, c: QColor) -> None:
+    """减少缩进：跟上面反过来，箭头朝左。"""
+    p.setBrush(Qt.NoBrush)
+    p.setPen(_pen(c, 1.5, cap=Qt.RoundCap))
+    p.drawLine(QPointF(3.4, 4.4), QPointF(3.4, 13.6))
+    p.drawLine(QPointF(6.0, 4.4), QPointF(6.0, 13.6))
+    p.drawLine(QPointF(8.6, 9.0), QPointF(14.2, 9.0))
+    p.drawPolyline([QPointF(11.0, 6.4), QPointF(8.4, 9.0), QPointF(11.0, 11.6)])
+
+
+def _draw_image(p: QPainter, c: QColor) -> None:
+    """图片：一个相框，里面一座小山 + 太阳。
+
+    跟「链接」要区分开：链接是两个环，图片是框里有山。
+    """
+    p.setBrush(Qt.NoBrush)
+    p.setPen(_pen(c, 1.4))
+    p.drawRoundedRect(QRectF(2.8, 4.2, 12.4, 9.6), 1.6, 1.6)
+    # 山
+    p.setPen(_pen(c, 1.3, cap=Qt.RoundCap))
+    p.drawPolyline([QPointF(4.6, 12.2), QPointF(7.6, 8.6), QPointF(10.4, 12.2)])
+    p.drawPolyline([QPointF(9.2, 10.4), QPointF(11.6, 7.6), QPointF(13.6, 10.2)])
+    # 太阳
+    p.setBrush(c)
+    p.setPen(Qt.NoPen)
+    p.drawEllipse(QPointF(12.0, 6.6), 1.0, 1.0)
+
+
+def _draw_math(p: QPainter, c: QColor) -> None:
+    """行内公式：一个 sigma 的样子，代表「这是个数学式子」。
+
+    不用 `$` 字符——18px 下那个 S 形的曲线会糊成一团。
+    """
+    p.setBrush(Qt.NoBrush)
+    p.setPen(_pen(c, 1.6, cap=Qt.RoundCap))
+    p.drawPolyline([
+        QPointF(12.6, 4.4), QPointF(5.4, 4.4), QPointF(9.6, 9.0),
+        QPointF(5.4, 13.6), QPointF(12.6, 13.6),
+    ])
+
+
+def _draw_check(p: QPainter, c: QColor) -> None:
+    """对勾：一条折线。给「标记这页写完」这类动作留的位。"""
+    p.setBrush(Qt.NoBrush)
+    p.setPen(_pen(c, 2.0, cap=Qt.RoundCap))
+    p.drawPolyline([QPointF(4.0, 9.4), QPointF(7.6, 13.0), QPointF(14.0, 5.0)])
+
+
+def _draw_eraser(p: QPainter, c: QColor) -> None:
+    """橡皮：一个斜放的方块 + 一道底线。清格式用。"""
+    p.setBrush(Qt.NoBrush)
+    p.setPen(_pen(c, 1.4))
+    p.save()
+    p.translate(9.0, 9.0)
+    p.rotate(-35)
+    p.drawRoundedRect(QRectF(-4.6, -3.0, 9.2, 6.0), 1.2, 1.2)
+    p.restore()
+    p.setPen(_pen(c, 1.5, cap=Qt.RoundCap))
+    p.drawLine(QPointF(4.2, 14.2), QPointF(13.8, 14.2))
 
 
 # ---------------------------------------------------------------------------
@@ -303,6 +377,24 @@ def _draw_hr(p: QPainter, c: QColor) -> None:
     p.drawEllipse(QPointF(15.0, 9.0), 0.9, 0.9)
 
 
+def _draw_page(p: QPainter, c: QColor) -> None:
+    """分页：两张纸叠着，前一页后面探出下一页的角。
+
+    跟 `hr` 区分开：hr 是「一条线」，page 是「两页纸」——工具栏上
+    两个按钮挨着，只靠一条线分不清哪个是分页。
+    """
+    p.setBrush(Qt.NoBrush)
+    # 后一张纸：只画右上角露出来的那一截
+    p.setPen(_pen(c, 1.4))
+    p.drawRoundedRect(QRectF(5.6, 4.4, 8.8, 10.4), 1.6, 1.6)
+    # 前一张纸：盖住左下大半
+    p.setBrush(c)
+    p.setPen(Qt.NoPen)
+    p.drawRoundedRect(QRectF(3.0, 5.4, 8.8, 10.4), 1.6, 1.6)
+    # 前一张纸上挖两道浅色横线，像一页的内容
+    p.setBrush(Qt.NoBrush)
+
+
 def _draw_link(p: QPainter, c: QColor) -> None:
     """链接：两个交叠的环，斜着放。
 
@@ -359,6 +451,15 @@ _DRAW: dict[str, Callable[[QPainter, QColor], None]] = {
     "h1": _draw_h1,
     "h2": _draw_h2,
     "h3": _draw_h3,
+    "h4": _draw_h4,
+    "h5": _draw_h5,
+    "h6": _draw_h6,
+    "indent": _draw_indent,
+    "outdent": _draw_outdent,
+    "image": _draw_image,
+    "math": _draw_math,
+    "check": _draw_check,
+    "eraser": _draw_eraser,
     "ul": _draw_ul,
     "ol": _draw_ol,
     "task": _draw_task,
@@ -366,6 +467,7 @@ _DRAW: dict[str, Callable[[QPainter, QColor], None]] = {
     "codeblock": _draw_codeblock,
     "table": _draw_table,
     "hr": _draw_hr,
+    "page": _draw_page,
     "link": _draw_link,
     "close": _draw_close,
     "book": _draw_book,

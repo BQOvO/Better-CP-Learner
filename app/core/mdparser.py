@@ -441,6 +441,209 @@ def parse(text: str, quote_level: int = 0) -> list[Block]:
 
 
 # ---------------------------------------------------------------------------
+# 分页
+# ---------------------------------------------------------------------------
+
+# 一页最多放多少行。按「可见行」算：代码块里的每一行算一行，
+# 表格的每一行算一行，普通段落按折行估算。
+#
+# 为什么按行数而不是按渲染后的像素高度：算像素得先排版，而封面
+# （mdrender）是在另一个模块里、还要等控件有宽度。行数是纯文本就能
+# 算出来的，切页时不用碰任何控件，改一个字也不用重新量一遍。
+# 代价是行高不一样（标题比正文高、代码块更矮），所以这里放一个
+# 换算系数，让「一页」在视觉上大致接近满屏。
+PAGE_LINES = 46
+
+
+@dataclass
+class Page:
+    """一页：属于这一页的 Markdown 原文 + 它覆盖的行号范围。
+
+    `text` 是**可以直接喂给编辑器的原文片段**（翻页时编辑区就换成它），
+    `blocks` 是同一段解析出来的结构（预览用）。
+    行号左闭右开 [start_line, end_line)，按全文 split("\\n") 的下标算。
+    """
+
+    text: str
+    blocks: list[Block]
+    start_line: int
+    end_line: int
+    title: str = ""
+
+    @property
+    def empty(self) -> bool:
+        return not any(b.kind != "blank" for b in self.blocks)
+
+    @property
+    def line_count(self) -> int:
+        return max(0, self.end_line - self.start_line)
+
+
+def _unit_cost(line: str) -> float:
+    """这一行在页面上大约占几行的高度。
+
+    标题、空行、代码行、表格行的高度差挺大，全当 1 行算的话，
+    一页里塞三个标题和塞三行正文会完全不一样。这里给个粗估：
+    标题占 1.8 行（上下留白多），空行 0.5，其余按长度折算。
+    """
+    s = line.strip()
+    if not s:
+        return 0.5
+    if s.startswith("#"):
+        return 1.8
+    if s.startswith("|"):
+        return 1.1
+    # 长行会折行。中文按字符数估，一屏大概 60 多个字宽。
+    return max(1.0, len(line) / 62.0)
+
+
+def _fence_flags(lines: list[str]) -> list[bool]:
+    """每一行是否处在围栏代码块内部（含围栏行本身）。
+
+    代码块不能被劈开：劈开之后预览里会出现两个残缺的块、
+    编辑区里那个 ``` 也配对不上。
+    """
+    inside = [False] * len(lines)
+    fence = ""
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if fence:
+            inside[i] = True
+            if s.startswith(fence) and set(s) <= {fence[0]}:
+                fence = ""
+            continue
+        m = _FENCE_RE.match(line)
+        if m:
+            fence = m.group(2)
+            inside[i] = True
+    return inside
+
+
+def _break_candidates(lines: list[str]) -> list[int]:
+    """可以在它**前面**断页的行号。
+
+    只在「块边界」断：空行之后、或者标题之前。段中间、代码块中间、
+    表格中间断页，翻过去会看到一个从半句开始的页面，比页长了还难受。
+    """
+    inside = _fence_flags(lines)
+    out: list[int] = []
+    for i in range(1, len(lines)):
+        if inside[i] or inside[i - 1]:
+            # 代码块整体不拆：只有围栏块的前一行（块外）可以断
+            continue
+        prev = lines[i - 1]
+        cur = lines[i]
+        # 上一个块结束（空行）之后
+        if not prev.strip():
+            out.append(i)
+            continue
+        # 标题前面：紧贴着标题起新页，正好是「换一页」
+        if cur.lstrip().startswith("#"):
+            out.append(i)
+    return out
+
+
+def _fence_block_spans(lines: list[str]) -> list[tuple[int, int]]:
+    """每个围栏代码块的 [起始行, 结束行)，含围栏本身。"""
+    inside = _fence_flags(lines)
+    spans: list[tuple[int, int]] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        if not inside[i]:
+            i += 1
+            continue
+        a = i
+        while i < n and inside[i]:
+            i += 1
+        spans.append((a, i))
+    return spans
+
+
+def split_pages(text: str, page_lines: int = PAGE_LINES) -> list[Page]:
+    """把整篇 Markdown 自动切成若干页，不需要任何分隔符。
+
+    规则：从上往下累加「行高」，到一页的量就在最近的合法块边界
+    断页。断点优先选标题前（这样每页大体从一个标题开始），
+    找不到就用空行后，都没有就按行硬断（实在是一大段）。
+
+    没有分页符，也不用记住任何记号——写多少，自动分多少。
+    """
+    src = (text or "").lstrip("\ufeff")
+    lines = src.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if not lines:
+        lines = [""]
+
+    n = len(lines)
+    candidates = set(_break_candidates(lines))
+    # 每个围栏代码块的 [起, 止)。断页点绝不允许落进块内部。
+    fences = _fence_block_spans(lines)
+
+    def _inside_fence(idx: int) -> tuple[int, int] | None:
+        """idx 落在哪个代码块里（含围栏行）；不在任何一个里就返回 None。"""
+        for a, z in fences:
+            if a <= idx < z:
+                return a, z
+        return None
+
+    pages: list[Page] = []
+    start = 0
+
+    while start < n:
+        cost = 0.0
+        end = n
+        last_good = -1
+        i = start
+        while i < n:
+            line_cost = _unit_cost(lines[i])
+            if cost + line_cost > page_lines and i > start:
+                if i in candidates:
+                    last_good = i
+                break
+            cost += line_cost
+            if i in candidates:
+                last_good = i
+            i += 1
+
+        if i < n:
+            end = last_good if last_good > start else i
+        if end <= start:
+            end = min(start + 1, n)
+
+        # 兜底：断点落在代码块中间就推到块尾。宁可这一页长一点，
+        # 也不能让预览里出现半截围栏。
+        span = _inside_fence(end)
+        if span is not None and span[1] > end:
+            end = span[1]
+        if end <= start:
+            end = n
+
+        chunk = "\n".join(lines[start:end])
+        blocks = parse(chunk)
+        pages.append(Page(
+            text=chunk, blocks=blocks,
+            start_line=start, end_line=end,
+            title=_page_title(blocks, len(pages)),
+        ))
+        start = end
+
+    if not pages:
+        pages.append(Page(text="", blocks=[], start_line=0, end_line=0,
+                          title="第 1 页"))
+    return pages
+
+
+def _page_title(blocks: list[Block], index: int) -> str:
+    """这一页的标题：取第一个标题块，没有就用页号。"""
+    for b in blocks:
+        if b.kind == "heading":
+            t = _plain(b.spans).strip()
+            if t:
+                return t
+    return f"第 {index + 1} 页"
+
+
+# ---------------------------------------------------------------------------
 # 大纲（给预览左边那栏用）
 # ---------------------------------------------------------------------------
 

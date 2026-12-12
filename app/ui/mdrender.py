@@ -38,13 +38,13 @@ from __future__ import annotations
 import html as _html
 from typing import Optional
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import QTextBrowser, QWidget
 
 from app.core import mdparser as M
 from app.core.mdparser import (
-    BOLD, CODE, HIGHLIGHT, ITALIC, STRIKE, UNDERLINE, Block, Span,
+    BOLD, CODE, HIGHLIGHT, ITALIC, STRIKE, UNDERLINE, Block, Page, Span,
 )
 from app.ui import preview_theme as PT
 from app.ui import scaling
@@ -95,7 +95,16 @@ def _syn_colors() -> dict[str, str]:
 
 
 class MdView(QTextBrowser):
-    """Markdown 预览。只负责显示，解析和生成 HTML 都在外面。"""
+    """Markdown 预览。只负责显示，解析和生成 HTML 都在外面。
+
+    关于分页：**这个控件不分页**。分页的真相在页面上（templates.py）
+    ——那一层手里握着「每页一份文本」，翻页时直接喂这个控件一页的内容。
+    早一版这里是「拿到整篇、自己按 --- 切」，结果编辑区和预览各自
+    维护一份分页结果，两边一不一致就露馅。现在只有一个地方分页。
+    """
+
+    # 点了正文里的页内锚点（第几个标题）
+    heading_clicked = Signal(int)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -111,6 +120,10 @@ class MdView(QTextBrowser):
 
         self._text = ""
         self._blocks: list[Block] = []
+        # 页内锚点链接（href="#h0"）我们自己接管：Qt 也会跳，但我们
+        # 还要知道「点了第几个标题」——这样能把编辑器的光标一起带过去。
+        self.setOpenLinks(False)
+        self.anchorClicked.connect(self._on_anchor)
 
     # -- 对外 ------------------------------------------------------------
 
@@ -124,11 +137,55 @@ class MdView(QTextBrowser):
     def outline(self) -> list[tuple[int, str]]:
         return M.outline(self._blocks)
 
+    def headings(self) -> list[tuple[int, str]]:
+        """这一页的标题：(锚点下标, 文字)。目录用它。
+
+        锚点下标必须跟 render_html 里的计数**完全一致**——那边是
+        「每遇到一个 heading 就 +1，不管有没有文字」，所以这里也全部
+        计数，只是没文字的不进目录。
+        """
+        out: list[tuple[int, str]] = []
+        idx = 0
+        for b in self._blocks:
+            if b.kind != "heading":
+                continue
+            text = "".join(s.text for s in b.spans).strip()
+            if text:
+                out.append((idx, text))
+            idx += 1
+        return out
+
+    def scroll_to_heading(self, anchor: int) -> None:
+        """滚到第 anchor 个标题。"""
+        self.scrollToAnchor(heading_anchor(anchor))
+
     def restyle(self) -> None:
         """换主题后重新上色。内容没变，只是颜色全换一套。"""
         self._repaint()
 
     # -- 内部 ------------------------------------------------------------
+
+    def _on_anchor(self, url: QUrl) -> None:
+        """点了预览里的链接。
+
+        两种：
+          - `#h3` 页内锚点：滚过去，并告诉外面是第几个标题
+          - 其他 http(s)：交给系统浏览器
+
+        以前 setOpenExternalLinks(True) 让 Qt 自己处理，页内锚点它
+        也会跳——但外面收不到通知，编辑器的光标就不会跟着走。
+        """
+        s = url.toString()
+        if s.startswith("#h"):
+            try:
+                idx = int(s[2:])
+            except ValueError:
+                return
+            self.scroll_to_heading(idx)
+            self.heading_clicked.emit(idx)
+            return
+        if s.startswith(("http://", "https://")):
+            QDesktopServices.openUrl(url)
 
     def _repaint(self) -> None:
         bar = self.verticalScrollBar()
@@ -143,6 +200,16 @@ class MdView(QTextBrowser):
         f = QFont("Microsoft YaHei UI")
         f.setPixelSize(max(1, int(round(BODY_PX * scaling.current()))))
         return f
+
+
+def heading_anchor(index: int) -> str:
+    """第 index 个标题的锚点名。
+
+    只在这一页内部有效——翻页之后重新算，不需要全局唯一。
+    Qt 的富文本支持 `<a name="x">` + `<a href="#x">` 自己跳自己，
+    不用我们算滚动位置，也就不会因为行高估错而跳偏。
+    """
+    return f"h{index}"
 
 
 def render_html(blocks: list[Block]) -> str:
@@ -163,6 +230,7 @@ def render_html(blocks: list[Block]) -> str:
     # 试过 div 和段落都不出线。表格的两列可以：一格纯色条、一格放内容。
     i = 0
     n = len(blocks)
+    h_index = 0
     while i < n:
         b = blocks[i]
 
@@ -187,9 +255,14 @@ def render_html(blocks: list[Block]) -> str:
             )
             continue
 
+        if b.kind == "heading":
+            # 每个标题挂一个锚点。目录侧用 href="#h0" 这类链接跳过来，
+            # 由 Qt 自己滚——我们不算位置，也就不会因为行高估错而偏。
+            parts.append(f'<a name="{heading_anchor(h_index)}"></a>')
+            h_index += 1
+
         parts.append(_render_block(b))
         i += 1
-
     parts.append("</body>")
     return "".join(parts)
 

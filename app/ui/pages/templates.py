@@ -37,15 +37,16 @@ from typing import Optional
 from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
-    QFileDialog, QFrame, QHBoxLayout, QLabel, QMessageBox,
+    QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QMessageBox,
     QPlainTextEdit, QPushButton, QSplitter, QVBoxLayout, QWidget,
 )
 
 from app.core import mdexport as X
+from app.core import mdpages
 from app.ui.mdrender import MdView
 from app.ui.state import AppState
 from app.ui.theme import CONTROL, RADIUS, SIZE, SPACE, P
-from app.ui.widgets.layoututil import clear_layout
+from app.ui.widgets.layoututil import clear_layout, flush_deletes
 
 # 预览刷新的延迟。每次按键都重排 Markdown，长文档会明显卡手；
 # 停手 220ms 再刷，体感上还是「边打边出」，但不占 CPU。
@@ -379,6 +380,11 @@ class TemplatesPage(QWidget):
         self.state = state
         self._dirty = False
         self._loading = False     # 正在灌内容，别当成用户输入
+        # 当前在看第几页（从 1 开始）。分页由预览那边算。
+        self._page = 1
+        # 关掉「编辑区滚动自动翻页」的开关。默认开着：
+        # 在左边写着写着往下走，右边跟着翻，比反过来手动找页自然。
+        self._pages_on = True
 
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
@@ -455,29 +461,50 @@ class TemplatesPage(QWidget):
         lay.addWidget(flow, 1)
 
         # (图标名, tooltip, 处理函数名)
+        #
+        # 编排原则：按「写一张速查表时的实际顺序」摆，最常用的靠左。
+        # 分四组，组间一条竖线：
+        #   1. 历史          撤销 / 重做
+        #   2. 标题          一到六级，含「正文」（去掉标题）
+        #   3. 行内样式      粗斜删下、代码、高亮、公式
+        #   4. 块级与插入    列表、待办、引用、缩进、代码块、表格、链接、
+        #                    图片、分页
+        #
+        # 之前只有 h1/h2/h3，写长一点的速查表到第四级标题就没按钮了，
+        # 只能手敲 `####`。这一版补齐到六级，并加了一个「正文」钮——
+        # 标题写错了要退回普通段落，没有这个钮只能手动删井号。
         groups = [
             [("undo", "撤销  Ctrl+Z", "undo"),
              ("redo", "重做  Ctrl+Y", "redo")],
+
+            [("h1", "一级标题  # ", "h1"),
+             ("h2", "二级标题  ## ", "h2"),
+             ("h3", "三级标题  ### ", "h3"),
+             ("h4", "四级标题  #### ", "h4"),
+             ("h5", "五级标题  ##### ", "h5"),
+             ("h6", "六级标题  ###### ", "h6"),
+             ("eraser", "变回正文（去掉行首的 # / - / 1. / >）", "plain")],
 
             [("bold", "粗体  **文字**", "bold"),
              ("italic", "斜体  *文字*", "italic"),
              ("strike", "删除线  ~~文字~~", "strike"),
              ("underline", "下划线  <u>文字</u>", "underline"),
              ("code", "行内代码  `代码`", "code"),
-             ("highlight", "高亮  ==文字==", "highlight")],
+             ("highlight", "高亮  ==文字==", "highlight"),
+             ("math", "行内公式  $O(n\\log n)$", "math")],
 
-            [("h1", "一级标题", "h1"),
-             ("h2", "二级标题", "h2"),
-             ("h3", "三级标题", "h3"),
-             ("ul", "无序列表", "ul"),
+            [("ul", "无序列表", "ul"),
              ("ol", "有序列表", "ol"),
-             ("task", "待办事项", "task"),
-             ("quote", "引用", "quote")],
-
-            [("codeblock", "代码块（带语言）", "codeblock"),
+             ("task", "待办事项  - [ ]", "task"),
+             ("quote", "引用  >", "quote"),
+             ("indent", "增加缩进  Tab", "indent"),
+             ("outdent", "减少缩进  Shift+Tab", "outdent"),
+             ("codeblock", "代码块（带语言）", "codeblock"),
              ("table", "表格", "table"),
-             ("hr", "分隔线", "hr"),
-             ("link", "链接", "link")],
+             ("link", "链接  [文字](地址)", "link"),
+             ("image", "图片  ![说明](地址)", "image"),
+             ("hr", "分隔线  ---", "hr"),
+             ("page", "另起一页（在当前页后面加一张空页）", "page")],
         ]
 
         handlers = {
@@ -491,17 +518,26 @@ class TemplatesPage(QWidget):
             "underline": lambda: self._wrap("<u>", "</u>"),
             "code": lambda: self._wrap("`", "`"),
             "highlight": lambda: self._wrap("==", "=="),
+            "math": lambda: self._wrap("$", "$"),
             "h1": lambda: self._prefix("# "),
             "h2": lambda: self._prefix("## "),
             "h3": lambda: self._prefix("### "),
+            "h4": lambda: self._prefix("#### "),
+            "h5": lambda: self._prefix("##### "),
+            "h6": lambda: self._prefix("###### "),
+            "plain": self._strip_prefix,
             "ul": lambda: self._prefix("- "),
             "ol": lambda: self._prefix("1. "),
             "task": lambda: self._prefix("- [ ] "),
             "quote": lambda: self._prefix("> "),
+            "indent": lambda: self._indent(1),
+            "outdent": lambda: self._indent(-1),
             "codeblock": self._insert_codeblock,
             "table": self._insert_table,
             "hr": lambda: self._insert_block("\n---\n"),
+            "page": self._insert_page_break,
             "link": self._insert_link,
+            "image": self._insert_image,
         }
 
         self._tool_buttons: list[ToolBtn] = []
@@ -556,6 +592,9 @@ class TemplatesPage(QWidget):
 
         self.editor = Editor()
         self.editor.textChanged.connect(self._on_text_changed)
+        # 光标位置变了就看看是不是换页了。用 cursorPositionChanged 而不是
+        # 滚动条：滚轮只是「看」，光标才是「我要在这儿写」。
+        self.editor.cursorPositionChanged.connect(self._sync_page_from_cursor)
         ev.addWidget(self.editor, 1)
 
     def _build_preview(self) -> None:
@@ -574,12 +613,46 @@ class TemplatesPage(QWidget):
             f"letter-spacing:.6px; background:transparent;")
         head.addWidget(self.preview_head)
         head.addStretch(1)
+
+        # 本页标题的快速跳转。放在「预览」这一行右边：它是给这一栏
+        # 用的，放别处反而要找。
+        self.heading_combo = QComboBox()
+        self.heading_combo.setToolTip("跳到这一页的某个标题")
+        self.heading_combo.setFixedWidth(168)
+        self.heading_combo.setFixedHeight(22)
+        self.heading_combo.setCursor(Qt.PointingHandCursor)
+        self.heading_combo.setStyleSheet(f"""
+            QComboBox {{
+                background: transparent;
+                border: 1px solid {P.line};
+                border-radius: {RADIUS.XS}px;
+                color: {P.dim};
+                font-size: {SIZE.MICRO}px;
+                padding: 0 6px;
+            }}
+            QComboBox:hover {{ border-color: {P.hover_line}; color: {P.txt}; }}
+            QComboBox::drop-down {{ border: none; width: 14px; }}
+            QComboBox QAbstractItemView {{
+                background: {P.panel};
+                border: 1px solid {P.line};
+                color: {P.txt};
+                selection-background-color: {P.accent_bg};
+                selection-color: {P.txt};
+                outline: none;
+            }}
+        """)
+        self.heading_combo.activated.connect(self._on_heading_picked)
+        head.addWidget(self.heading_combo)
+
         pv.addLayout(head)
 
         self.preview = MdView()
         self.preview.setStyleSheet(
             "QTextBrowser { background: transparent; border: none; }")
+        # 点预览正文里的标题锚点（如果有人写了 #h0 这种链接）也跟过去
+        self.preview.heading_clicked.connect(self._jump_to_heading)
         pv.addWidget(self.preview, 1)
+        pv.addWidget(self._build_pager())
 
     @staticmethod
     def _preview_qss() -> str:
@@ -600,6 +673,298 @@ class TemplatesPage(QWidget):
                 border-radius: {RADIUS.LG}px;
             }}
         """
+
+    def _build_pager(self) -> QWidget:
+        """预览下面那条翻页栏。
+
+        为什么放预览这边而不是顶部：分页是**给人看的那一栏**的属性，
+        编辑区本来就是连续的一片纸。人翻到第 3 页，左边跟着滚到
+        第 3 页的头，眼睛才不用自己找。
+
+        为什么不做成「左边一列目录」：模板是上赛场翻的一张纸，
+        横着一张表更接近翻纸的手感，也不吃掉正文宽度。
+        """
+        bar = QWidget()
+        bar.setObjectName("mdPager")
+        bar.setStyleSheet("QWidget#mdPager { background: transparent; }")
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(0, SPACE.XS, 0, 0)
+        lay.setSpacing(SPACE.XS)
+
+        self.btn_prev = QPushButton("‹")
+        self.btn_prev.setToolTip("上一页（PageUp）")
+        self.btn_prev.setCursor(Qt.PointingHandCursor)
+        self.btn_prev.setFocusPolicy(Qt.NoFocus)
+        self.btn_prev.setFixedSize(24, 22)
+        self.btn_prev.setStyleSheet(self._pager_btn_qss())
+        self.btn_prev.clicked.connect(lambda: self._goto_page(self._page - 1))
+        lay.addWidget(self.btn_prev)
+
+        # 页签：一页一个，页多了自动缩小字号、靠 FlowBar 折行。
+        self._page_bar = FlowBar(hgap=4, vgap=4)
+        self._page_bar.setStyleSheet("background: transparent;")
+        self._page_bar.setMinimumHeight(22)
+        lay.addWidget(self._page_bar, 1)
+
+        self.btn_next = QPushButton("›")
+        self.btn_next.setToolTip("下一页（PageDown）")
+        self.btn_next.setCursor(Qt.PointingHandCursor)
+        self.btn_next.setFocusPolicy(Qt.NoFocus)
+        self.btn_next.setFixedSize(24, 22)
+        self.btn_next.setStyleSheet(self._pager_btn_qss())
+        self.btn_next.clicked.connect(lambda: self._goto_page(self._page + 1))
+        lay.addWidget(self.btn_next)
+
+        self.page_label = QLabel("1 / 1")
+        self.page_label.setStyleSheet(
+            f"color:{P.dim2}; font-size:{SIZE.MICRO}px; "
+            f"background:transparent;")
+        lay.addWidget(self.page_label)
+
+        self.btn_add_page = QPushButton("+ 加一页")
+        self.btn_add_page.setToolTip("在当前页后面加一张新的空页（Ctrl+Enter）")
+        self.btn_add_page.setCursor(Qt.PointingHandCursor)
+        self.btn_add_page.setFocusPolicy(Qt.NoFocus)
+        self.btn_add_page.setFixedHeight(22)
+        self.btn_add_page.setStyleSheet(self._pager_btn_qss())
+        self.btn_add_page.clicked.connect(self._add_page)
+        lay.addWidget(self.btn_add_page)
+
+        self.btn_del_page = QPushButton("删这页")
+        self.btn_del_page.setToolTip("把当前页删掉")
+        self.btn_del_page.setCursor(Qt.PointingHandCursor)
+        self.btn_del_page.setFocusPolicy(Qt.NoFocus)
+        self.btn_del_page.setFixedHeight(22)
+        self.btn_del_page.setStyleSheet(self._pager_btn_qss())
+        self.btn_del_page.clicked.connect(self._delete_page)
+        lay.addWidget(self.btn_del_page)
+
+        return bar
+
+    def _pager_btn_qss(self) -> str:
+        return f"""
+            QPushButton {{
+                background: transparent;
+                border: 1px solid {P.line};
+                border-radius: {RADIUS.XS}px;
+                color: {P.dim};
+                font-size: 13px;
+                padding: 0;
+            }}
+            QPushButton:hover {{
+                background: {P.panel2};
+                border-color: {P.hover_line};
+                color: {P.txt};
+            }}
+            QPushButton:disabled {{
+                color: {P.line}; border-color: {P.line2};
+            }}
+        """
+
+    def _page_chip_qss(self, active: bool) -> str:
+        """页签样式。当前的用主色实心，其余描边。"""
+        if active:
+            return f"""
+                QPushButton {{
+                    background: {P.accent};
+                    border: 1px solid {P.accent};
+                    border-radius: {RADIUS.XS}px;
+                    color: #ffffff;
+                    font-size: {SIZE.MICRO}px;
+                    padding: 0 8px;
+                }}
+            """
+        return f"""
+            QPushButton {{
+                background: transparent;
+                border: 1px solid {P.line};
+                border-radius: {RADIUS.XS}px;
+                color: {P.dim};
+                font-size: {SIZE.MICRO}px;
+                padding: 0 8px;
+            }}
+            QPushButton:hover {{
+                background: {P.panel2};
+                border-color: {P.hover_line};
+                color: {P.txt};
+            }}
+        """
+
+    def _rebuild_headings(self) -> None:
+        """按当前页的标题重建跳转下拉框。"""
+        combo = getattr(self, "heading_combo", None)
+        if combo is None:
+            return
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            items = self.preview.headings()
+            if not items:
+                combo.addItem("（这一页没有标题）", -1)
+                combo.setEnabled(False)
+                return
+            combo.setEnabled(True)
+            combo.addItem("跳到标题…", -1)
+            for anchor, text in items:
+                shown = text if len(text) <= 14 else text[:14] + "…"
+                combo.addItem(shown, anchor)
+            combo.setCurrentIndex(0)
+        finally:
+            combo.blockSignals(False)
+
+    def _on_heading_picked(self, index: int) -> None:
+        anchor = self.heading_combo.itemData(index)
+        if anchor is None or anchor < 0:
+            return
+        self._jump_to_heading(anchor)
+
+    def _jump_to_heading(self, anchor: int) -> None:
+        """预览滚到第 anchor 个标题，编辑区光标也挪到那一行。
+
+        预览那边靠 Qt 的锚点自己滚（位置一定准）；编辑区这边得自己
+        找行——所以要在当前页的原文里数一遍标题，取第 anchor 个。
+        """
+        self.preview.scroll_to_heading(anchor)
+
+        text = self.editor.toPlainText()
+        import re as _re
+
+        line = 0
+        seen = -1
+        for i, raw in enumerate(text.split("\n")):
+            if _re.match(r"^\s{0,3}#{1,6}\s+", raw):
+                seen += 1
+                if seen == anchor:
+                    line = i
+                    break
+        else:
+            return
+
+        doc = self.editor.document()
+        blk = doc.findBlockByNumber(line)
+        if blk.isValid():
+            cur = self.editor.textCursor()
+            cur.setPosition(blk.position())
+            self.editor.setTextCursor(cur)
+            self.editor.centerCursor()
+
+    def _rebuild_pager(self) -> None:
+        """按当前页重建页签。"""
+        if not hasattr(self, "_page_bar"):
+            return
+        # FlowBar 不是 QLayout，clear_layout 用不了（它会去调 count()）。
+        # 这里逐个 setParent(None) 再 deleteLater，跟 clear_layout 的
+        # 做法一致，然后立刻把删除事件执行掉——不然翻页十几次会攒下
+        # 一堆看不见的按钮。
+        for w in list(self._page_bar._items):
+            w.setParent(None)
+            w.hide()
+            w.deleteLater()
+        self._page_bar._items.clear()
+        self._page_bar.setFixedHeight(22)
+        flush_deletes()
+
+        total = len(self._pages)
+        self._page = min(max(1, self._page), total)
+
+        from app.core.mdparser import _page_title, parse
+
+        for i, text in enumerate(self._pages):
+            try:
+                title = _page_title(parse(text), i)
+            except Exception:  # noqa: BLE001
+                title = ""
+            label = mdpages.page_label(i, total, title)
+            btn = QPushButton(label)
+            btn.setToolTip(f"第 {i + 1} 页：{title or '（空页）'}")
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFocusPolicy(Qt.NoFocus)
+            btn.setFixedHeight(22)
+            btn.setStyleSheet(self._page_chip_qss(i + 1 == self._page))
+            btn.clicked.connect(lambda _=False, p=i + 1: self._goto_page(p))
+            self._page_bar.add(btn)
+
+        self.page_label.setText(f"{self._page} / {total}")
+        self.btn_prev.setEnabled(self._page > 1)
+        self.btn_next.setEnabled(self._page < total)
+        if hasattr(self, "btn_del_page"):
+            self.btn_del_page.setEnabled(total > 1)
+
+    def _goto_page(self, page: int) -> None:
+        """翻到第 page 页。
+
+        编辑区和预览**换的是同一份内容**——不是「滚到对应位置」，
+        是真的换成那一页。所以不存在对不齐的问题。
+        """
+        total = len(self._pages)
+        page = max(1, min(page, total))
+        if page == self._page:
+            return
+        self._flush_current_page()   # 先把这页打的字存回数组
+        self._show_page(page)
+        self.editor.setFocus()
+
+    def _add_page(self) -> None:
+        """在当前页后面插一张空页，并翻过去。
+
+        「加一页」比「插分页符」更符合翻纸的感觉：你在第 1 页写满了，
+        想接着写第 2 页，那就直接加一张。
+        """
+        self._flush_current_page()
+        at = self._page  # 插到当前页之后
+        self._pages.insert(at, "")
+        self._dirty = True
+        self._show_page(at + 1)
+        self._save()
+        self.editor.setFocus()
+
+    def _delete_page(self) -> None:
+        """删掉当前页。只剩一页时不允许删。"""
+        total = len(self._pages)
+        if total <= 1:
+            self.state.notify_toast("只剩一页了，删不了", "warn")
+            return
+        ans = QMessageBox.question(
+            self, "删掉这一页",
+            f"第 {self._page} 页会被删掉。这一页的内容不会留在别处。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ans != QMessageBox.Yes:
+            return
+        idx = self._page - 1
+        self._pages.pop(idx)
+        self._dirty = True
+        self._show_page(min(self._page, len(self._pages)))
+        self._save()
+        self.editor.setFocus()
+
+    def _move_page(self, delta: int) -> None:
+        """把当前页往前/往后挪一位。写模板时排序比删了重写省事。"""
+        idx = self._page - 1
+        j = idx + delta
+        if not (0 <= j < len(self._pages)):
+            return
+        self._flush_current_page()
+        self._pages[idx], self._pages[j] = self._pages[j], self._pages[idx]
+        self._dirty = True
+        self._show_page(j + 1)
+        self._save()
+
+    def _sync_page_from_cursor(self) -> None:
+        """以前是「编辑区滚到别的页，预览跟着翻」。
+
+        现在不需要了：编辑区里只有当前页，翻不到别处去。
+        留着这个方法是因为信号还连着（见 _build_editor），
+        直接空实现比断开信号更不容易漏。
+        """
+        return
+
+    def _insert_page_break(self) -> None:
+        """「插入分页」= 在当前页后面加一页。
+
+        以前它往正文里塞一条 `---`。现在页是独立的，这条函数自然
+        变成「加页」——同一个按钮，手感更直接：不用管线在哪。
+        """
+        self._add_page()
 
     def _build_status(self) -> QWidget:
         """底部一行：状态点 + 文字，右边导出。
@@ -664,6 +1029,11 @@ class TemplatesPage(QWidget):
             (QKeySequence("Ctrl+B"), lambda: self._wrap("**", "**")),
             (QKeySequence("Ctrl+I"), lambda: self._wrap("*", "*")),
             (QKeySequence("Ctrl+`"), lambda: self._wrap("`", "`")),
+            (QKeySequence("Ctrl+Return"), self._insert_page_break),
+            # 翻页用 PageUp / PageDown。不用 Ctrl+←→——那是按词移动光标，
+            # 写东西的时候天天要按。
+            (QKeySequence("PageUp"), lambda: self._goto_page(self._page - 1)),
+            (QKeySequence("PageDown"), lambda: self._goto_page(self._page + 1)),
             (QKeySequence.Undo, lambda: self.editor.undo()),
             (QKeySequence.Redo, lambda: self.editor.redo()),
         ):
@@ -704,27 +1074,76 @@ class TemplatesPage(QWidget):
     # -- 存取 ------------------------------------------------------------
 
     def _load(self) -> None:
-        """从库里读完那一份。没有就放一份起手式进去。
+        """从库里读出来。
 
-        存在 settings 表里，不单独建表——只有一份东西，为此加一张表
-        是浪费（这也是把「模板库」砍成「一份文件」之后省下的那层）。
+        存的是**每页一份**（JSON 数组），不是一整篇加分隔符。
+        为什么：这一版的页是独立的东西，不是从长文里切出来的——
+        你写第一页就是第一页，翻到第二页写就是第二页，中间没有任何
+        需要你维护的记号。拼接只在导出那一刻发生。
+
+        向后兼容：老版本存的是 `template_content` 一整篇纯文本，
+        读不到新格式时把它当一份，按行数自动分页。
         """
-        raw = self.state.store.get_setting("template_content", "")
+        from app.core import mdpages
+        from app.core.mdparser import split_pages
+
+        pages = mdpages.load_pages(self.state.store)
+        if not pages:
+            # 老格式（或者全新）：一整篇文本，自动分页
+            raw = self.state.store.get_setting("template_content", "")
+            if raw:
+                pages = [p.text for p in split_pages(raw)]
+            else:
+                pages = [STARTER]
+
+        self._pages = pages or [""]
+        self._page = 1
+        self._dirty = not bool(mdpages.load_pages(self.state.store))
+
+        self._show_page(1)
+        if self._dirty:
+            self._save()
+
+    def _doc_text(self) -> str:
+        """把所有页拼成一整篇。导出和统计用。"""
+        self._flush_current_page()
+        return mdpages.join_pages(self._pages)
+
+    def _flush_current_page(self) -> None:
+        """把编辑器里正在显示的这页内容写回页数组。
+
+        编辑器只是当前页的一个视图，真相在 self._pages 里。
+        每次切页、保存、导出之前都要先把编辑器内容收回去，
+        否则刚打的字会丢。
+        """
+        if not self._pages:
+            return
+        idx = self._page - 1
+        if 0 <= idx < len(self._pages):
+            self._pages[idx] = self.editor.toPlainText()
+
+    def _show_page(self, page: int) -> None:
+        """让编辑器显示第 page 页。
+
+        编辑区和预览换的是**同一份文本**，不是「滚到对应位置」。
+        """
+        total = len(self._pages)
+        page = max(1, min(page, total))
+        self._page = page
+        text = self._pages[page - 1]
+
         self._loading = True
         try:
-            self.editor.setPlainText(raw if raw else STARTER)
+            self.editor.setPlainText(text)
+            cur = self.editor.textCursor()
+            cur.setPosition(0)
+            self.editor.setTextCursor(cur)
         finally:
             self._loading = False
-        self._dirty = not raw
-        if not raw:
-            self._save()
-        # 直接刷，不走计时器。
-        # `_preview_timer.start(0)` 在构造期是不生效的——那时候事件循环
-        # 还没转起来，0ms 定时器要等到下一次事件处理才触发。结果页面刚
-        # 打开时预览是空白，要等用户打第一个字才冒出来（实测：初始化后
-        # 预览 0 字，编辑器 871 字）。_load 只在建页面和切换回来时调，
-        # 直接同步刷一次代价很小。
-        self._refresh_preview()
+
+        self.preview.set_markdown(text)
+        self._rebuild_pager()
+        self._rebuild_headings()
         self._update_status()
 
     def _save(self, force: bool = False) -> None:
@@ -737,9 +1156,11 @@ class TemplatesPage(QWidget):
         """
         if not self._dirty and not force:
             return
+        # 编辑器里只有当前这一页，存之前先把它收回页数组，
+        # 否则刚打的字只留在控件里，一翻页就没了。
+        self._flush_current_page()
         try:
-            self.state.store.set_setting(
-                "template_content", self.editor.toPlainText())
+            mdpages.save_pages(self.state.store, self._pages)
         except Exception as e:  # noqa: BLE001
             import logging
 
@@ -764,13 +1185,29 @@ class TemplatesPage(QWidget):
         self._update_status()
 
     def _refresh_preview(self) -> None:
-        self.preview.set_markdown(self.editor.toPlainText())
+        """预览跟着编辑区走。
+
+        两者显示的是同一页，所以内容天然一致——这正是「预览显示什么，
+        编辑区就是什么」的实现方式：它们读的是同一份东西，不是靠滚动
+        位置去对齐。
+        """
+        if not self._pages:
+            return
+        idx = self._page - 1
+        if 0 <= idx < len(self._pages):
+            self._pages[idx] = self.editor.toPlainText()
+            self.preview.set_markdown(self._pages[idx])
+        self._rebuild_pager()
+        self._rebuild_headings()
+        self._update_status()
 
     def _update_status(self) -> None:
         from app.core.mdparser import stats
 
-        words, lines = stats(self.editor.toPlainText())
-        txt = f"{words} 字 · {lines} 行"
+        # 字数按整篇算（导出的是整篇），不是只看当前页——
+        # 「这份模板多大」是整体的事。
+        words, lines = stats(self._doc_text())
+        txt = f"{words} 字 · {lines} 行 · {len(self._pages)} 页"
         self.count_label.setText(txt)
         if hasattr(self, "count_label_bottom"):
             self.count_label_bottom.setText(txt)
@@ -879,6 +1316,133 @@ class TemplatesPage(QWidget):
             cur.endEditBlock()
         self.editor.setFocus()
 
+    def _strip_prefix(self) -> None:
+        """把选中行（或当前行）的块标记全去掉，变回正文。
+
+        标题写错了、列表不想要了，以前只能手动把 `## ` 删掉。
+        这个按钮就是「退回普通段落」。
+        """
+        cur = self.editor.textCursor()
+        if cur.hasSelection():
+            start = cur.selectionStart()
+            end = cur.selectionEnd()
+        else:
+            start = end = cur.position()
+
+        doc = self.editor.document()
+        first = doc.findBlock(start)
+        last = doc.findBlock(end)
+
+        blocks = []
+        blk = first
+        while blk.isValid():
+            if blk.blockNumber() > last.blockNumber():
+                break
+            if blk is not first and end == blk.position():
+                break
+            blocks.append(blk)
+            if blk.blockNumber() >= last.blockNumber():
+                break
+            blk = blk.next()
+
+        if not blocks:
+            self.editor.setFocus()
+            return
+
+        strip_re = self._prefix_family_re("")
+        cur.beginEditBlock()
+        try:
+            for b in blocks:
+                c = self.editor.textCursor()
+                c.setPosition(b.position())
+                c.setPosition(b.position() + b.length() - 1,
+                              QTextCursor.MoveMode.KeepAnchor)
+                text = c.selectedText()
+                indent = text[:len(text) - len(text.lstrip())]
+                body = text[len(indent):]
+                # 连缩进一起清掉：缩进也是块标记的一部分，
+                # 「变回正文」就该顶格。
+                c.insertText(strip_re.sub("", body, count=1))
+        finally:
+            cur.endEditBlock()
+        self.editor.setFocus()
+
+    def _indent(self, direction: int) -> None:
+        """给选中的行（或当前行）加一层 / 减一层缩进。
+
+        每层两个空格。为什么不是 Tab：Markdown 里 Tab 是「缩进代码块」，
+        四空格会直接把这几行变成代码。两空格是列表嵌套的常规写法，
+        预览里也按嵌套层级显示。
+        """
+        cur = self.editor.textCursor()
+        if cur.hasSelection():
+            start = cur.selectionStart()
+            end = cur.selectionEnd()
+        else:
+            start = end = cur.position()
+
+        doc = self.editor.document()
+        first = doc.findBlock(start)
+        last = doc.findBlock(end)
+
+        blocks = []
+        blk = first
+        while blk.isValid():
+            if blk.blockNumber() > last.blockNumber():
+                break
+            if blk is not first and end == blk.position():
+                break
+            blocks.append(blk)
+            if blk.blockNumber() >= last.blockNumber():
+                break
+            blk = blk.next()
+
+        if not blocks:
+            self.editor.setFocus()
+            return
+
+        cur.beginEditBlock()
+        try:
+            for b in blocks:
+                c = self.editor.textCursor()
+                c.setPosition(b.position())
+                text = b.text()
+                if direction > 0:
+                    c.insertText("  ")
+                else:
+                    # 只去掉一层（最多两个空格），不要把原本对齐的缩进
+                    # 一次全吃掉
+                    head = text[:len(text) - len(text.lstrip())]
+                    drop = min(2, len(head))
+                    if drop:
+                        c.setPosition(b.position() + drop,
+                                      QTextCursor.MoveMode.KeepAnchor)
+                        c.removeSelectedText()
+        finally:
+            cur.endEditBlock()
+        self.editor.setFocus()
+
+    def _insert_image(self) -> None:
+        """插一张图片的 Markdown 语法。
+
+        预览里显示不了本地图片（Qt 富文本的限制，见 mdparser 里
+        IMAGE_FLAG 那段注释），所以这里只负责把语法写对——
+        导出到 GitHub / Typora 里是真能看到图的。
+        """
+        cur = self.editor.textCursor()
+        sel = cur.selectedText().replace("\u2029", "\n").strip()
+        alt = sel or "说明"
+        cur.beginEditBlock()
+        try:
+            cur.insertText(f"![{alt}](图片地址)")
+            # 光标停在「图片地址」上，直接粘 URL
+            pos = cur.position() - len("图片地址)]")
+            cur.setPosition(pos + len("图片地址"))
+        finally:
+            cur.endEditBlock()
+        self.editor.setTextCursor(cur)
+        self.editor.setFocus()
+
     @staticmethod
     def _prefix_family_re(prefix: str) -> "re.Pattern[str]":
         """清理行首标记用的正则。
@@ -984,10 +1548,15 @@ class TemplatesPage(QWidget):
         return box.clickedButton() is b_std
 
     def _export(self) -> None:
-        """导出成 .md。名字在这里才问——平时不用管文件名。"""
+        """导出成 .md。名字在这里才问——平时不用管文件名。
+
+        导出的是**整篇**：所有页按顺序拼起来。页只在程序里存在，
+        导出去就是一份连续的 Markdown，页与页之间两个换行——
+        拿去打印、贴进 Typora、传 GitHub 都是正常的一份文档。
+        """
         self._save()
 
-        md = self.editor.toPlainText()
+        md = self._doc_text()
         if self._ask_export_standard(md):
             md = X.to_standard(md)
 
@@ -1045,25 +1614,28 @@ class TemplatesPage(QWidget):
         if ans != QMessageBox.Yes:
             return
 
-        self._loading = True
-        try:
-            self.editor.setPlainText(text)
-        finally:
-            self._loading = False
+        # 导进来的是一整篇：按行数自动分页——这正是这次改动的目的，
+        # 一份几百行的速查表不该甩给你一个要自己找位置的滚动条。
+        from app.core.mdparser import split_pages
+
+        pieces = [p.text for p in split_pages(text)]
+        self._pages = pieces or [text]
+        self._page = 1
         self._dirty = True
+        self._show_page(1)
         self._save()
-        self._preview_timer.start(0)
-        self.state.notify_toast(f"导入了 {Path(path).name}", "ok")
+        self.state.notify_toast(
+            f"导入了 {Path(path).name}，分成 {len(self._pages)} 页", "ok")
 
     # -- 页面生命周期 ----------------------------------------------------
 
     def refresh(self) -> None:
         """切到这一页时调。
 
-        只在内容为空时重新载入——用户切出去看两眼再回来，
+        只在整份为空时重新载入——用户切出去看两眼再回来，
         光标位置和撤销记录不该丢。
         """
-        if not self.editor.toPlainText().strip():
+        if not any(p.strip() for p in self._pages):
             self._load()
         self._preview_timer.start(0)
 
