@@ -35,6 +35,7 @@ Qt 富文本有几个必须绕开的坑，写在对应代码旁边：
 
 from __future__ import annotations
 
+import contextlib
 import html as _html
 from typing import Optional
 
@@ -56,6 +57,29 @@ MONO_PX = 12.2
 # 标题字号，按级别。Plume 的标题层级拉得比较开，一级明显大。
 HEAD_PX = {1: 26, 2: 20.5, 3: 16.5, 4: 14.6, 5: 13.4, 6: 13.0}
 
+# 「强制浅色」的嵌套深度。
+#
+# 为什么不用参数一路传下去：`_tone()` 被 `_render_block`、`_inline`、
+# `_render_table`、`_code_html` 全都要调，加个参数就是改四五个签名、
+# 每个调用点都得传——漏一处就是那段还是深色，画在纸上像块疤。
+# 用一个模块级的计数器 + 上下文管理器，调用点一处都不用动。
+_FORCE_LIGHT = 0
+
+
+@contextlib.contextmanager
+def forced_light():
+    """在这个 with 里面渲染的东西一律按浅色配色走。
+
+    两个用处：导出 PDF（黑底文件根本没法打印）、预览里的白纸卡片
+    （纸就是白的，深色主题下也是白的）。
+    """
+    global _FORCE_LIGHT
+    _FORCE_LIGHT += 1
+    try:
+        yield
+    finally:
+        _FORCE_LIGHT -= 1
+
 
 def _esc(s: str) -> str:
     return _html.escape(s, quote=False)
@@ -70,10 +94,12 @@ def _tone():
 
     预览是「渲染出来的文档长什么样」，这个跟侧栏是蓝是灰无关。
     但深色主题下用白底预览会瞎眼，所以明暗必须跟随。
+
+    例外是 `forced_light()`：白纸卡片和 PDF 永远走浅色。
     """
     from app.ui import theme as t
 
-    return PT.tone(t.is_dark())
+    return PT.tone(False if _FORCE_LIGHT else t.is_dark())
 
 
 def _syn_colors() -> dict[str, str]:
@@ -97,10 +123,13 @@ def _syn_colors() -> dict[str, str]:
 class MdView(QTextBrowser):
     """Markdown 预览。只负责显示，解析和生成 HTML 都在外面。
 
-    关于分页：**这个控件不分页**。分页的真相在页面上（templates.py）
-    ——那一层手里握着「每页一份文本」，翻页时直接喂这个控件一页的内容。
+    关于分页：**这个控件不分页**。分页的真相在 `mdparser.split_pages`
+    ——按行数把一整篇切成若干段，预览那边一段一块纸（见 paperview.py）。
     早一版这里是「拿到整篇、自己按 --- 切」，结果编辑区和预览各自
     维护一份分页结果，两边一不一致就露馅。现在只有一个地方分页。
+
+    `set_paper(True)` 之后它是一张**纸**：底色永远是白的（不走深色
+    配色）、不出滚动条（高度由外面按内容撑）、边距按纸来。
     """
 
     # 点了正文里的页内锚点（第几个标题）
@@ -120,6 +149,7 @@ class MdView(QTextBrowser):
 
         self._text = ""
         self._blocks: list[Block] = []
+        self._paper = False
         # 页内锚点链接（href="#h0"）我们自己接管：Qt 也会跳，但我们
         # 还要知道「点了第几个标题」——这样能把编辑器的光标一起带过去。
         self.setOpenLinks(False)
@@ -127,12 +157,55 @@ class MdView(QTextBrowser):
 
     # -- 对外 ------------------------------------------------------------
 
+    def set_paper(self, paper: bool = True) -> None:
+        """把自己切成「一张纸」。
+
+        纸不该有滚动条：外面是 QScrollArea，纸自己滚会让滚轮在半路
+        被吃掉。纸也不该按深色配色画——纸是白的，深色主题下也是白的。
+        """
+        self._paper = bool(paper)
+        self.setVerticalScrollBarPolicy(
+            Qt.ScrollBarAlwaysOff if self._paper else Qt.ScrollBarAsNeeded)
+        self.setStyleSheet(
+            "QTextBrowser { background: transparent; border: none; }")
+        self._repaint()
+
+    def content_height(self) -> int:
+        """这份内容在这个宽度下要多少高（像素）。
+
+        纸卡片的高度靠它算。加一点余量：Qt 的文档高度是**排版后的**，
+        边距和段落间距有时算不进取整误差里，差 1px 就多出一条滚动条。
+        """
+        doc = self.document()
+        w = max(1, self.viewport().width())
+        doc.setTextWidth(w)
+        return int(doc.size().height()) + 2
+
     def set_markdown(self, text: str) -> None:
         if text == self._text:
             return
         self._text = text
         self._blocks = M.parse(text)
         self._repaint()
+
+    def line_offset(self, line_no: int) -> int:
+        """第 line_no 行（从 0 数）离文档顶端多少像素。
+
+        编辑区那边是按行滚的，预览这边只有排好版之后的像素坐标——
+        要联动就得有个换算。用文档布局给的块矩形，比按行高乘行数准
+        （标题、表格、代码块都不止一行高）。
+
+        行号越界就当 0：宁可滚回顶，别抛异常把整个预览搞崩。
+        """
+        try:
+            doc = self.document()
+            blk = doc.findBlockByNumber(int(line_no))
+            if not blk.isValid():
+                return 0
+            rect = doc.documentLayout().blockBoundingRect(blk)
+            return int(rect.top())
+        except Exception:  # noqa: BLE001
+            return 0
 
     def outline(self) -> list[tuple[int, str]]:
         return M.outline(self._blocks)
@@ -191,7 +264,16 @@ class MdView(QTextBrowser):
         bar = self.verticalScrollBar()
         keep = bar.value()
         self.document().setDefaultFont(self._base_font())
-        self.setHtml(render_html(self._blocks))
+        if self._paper:
+            with forced_light():
+                html = render_html(self._blocks)
+            # 纸是白的。里面的文字按浅色配色，所以底色也得是白的，
+            # 否则深色主题下就是白字白纸。
+            html = html.replace(
+                'background:transparent;', 'background:#ffffff;', 1)
+            self.setHtml(html)
+        else:
+            self.setHtml(render_html(self._blocks))
         # setHtml 会把滚动位置弹回顶上。写东西的时候预览自己往上跳，
         # 体验非常糟——尤其是边写边看、光标在文档中段的时候。
         bar.setValue(keep)

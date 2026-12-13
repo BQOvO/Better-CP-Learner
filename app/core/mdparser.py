@@ -450,9 +450,15 @@ def parse(text: str, quote_level: int = 0) -> list[Block]:
 # 为什么按行数而不是按渲染后的像素高度：算像素得先排版，而封面
 # （mdrender）是在另一个模块里、还要等控件有宽度。行数是纯文本就能
 # 算出来的，切页时不用碰任何控件，改一个字也不用重新量一遍。
-# 代价是行高不一样（标题比正文高、代码块更矮），所以这里放一个
-# 换算系数，让「一页」在视觉上大致接近满屏。
-PAGE_LINES = 46
+# 代价是行高不一样（标题比正文高、代码块更矮），所以这里给一个
+# 偏保守的值，让「一页」在视觉上不超出 A4。
+#
+# 40 是怎么来的：A4 去掉页边距后版心高约 949 个 96dpi 逻辑像素，
+# 而按 `_unit_cost` 累加到 46 行时实测排出 1068 像素——超了 12%，
+# 导 PDF 时那一页就会被切成两张纸。拿 40 行去试，各页最高 900，
+# 留得住余量；再往下调只会让纸空一截。宽度变了也不用重算：560 到
+# 700 逻辑宽之间都验过，没有一页溢出。
+PAGE_LINES = 40
 
 
 @dataclass
@@ -560,6 +566,26 @@ def _fence_block_spans(lines: list[str]) -> list[tuple[int, int]]:
     return spans
 
 
+def _pull_heading_back(lines: list[str], inside: list[bool],
+                       candidates: set[int], start: int, end: int) -> int:
+    """页尾只剩一个光秃秃的标题时，把这个断点提到标题前面。
+
+    标题落在页底、它的正文翻到下一页，读起来像两个八竿子打不着的东西。
+    `#include` 那种在围栏代码块里的行也以 `#` 开头，所以要拿 inside
+    排掉——不然会把一个代码块从中间提上来。
+    """
+    j = end - 1
+    while j > start and not lines[j].strip():
+        j -= 1
+    if j <= start or j >= len(lines):
+        return end
+    if inside[j] or j not in candidates:
+        return end
+    if lines[j].lstrip().startswith("#"):
+        return j
+    return end
+
+
 def split_pages(text: str, page_lines: int = PAGE_LINES) -> list[Page]:
     """把整篇 Markdown 自动切成若干页，不需要任何分隔符。
 
@@ -575,6 +601,7 @@ def split_pages(text: str, page_lines: int = PAGE_LINES) -> list[Page]:
         lines = [""]
 
     n = len(lines)
+    inside_flags = _fence_flags(lines)
     candidates = set(_break_candidates(lines))
     # 每个围栏代码块的 [起, 止)。断页点绝不允许落进块内部。
     fences = _fence_block_spans(lines)
@@ -590,6 +617,15 @@ def split_pages(text: str, page_lines: int = PAGE_LINES) -> list[Page]:
     start = 0
 
     while start < n:
+        # 文末剩的只是几个空行时，不要再开一张纸。开着就是一张纯白页：
+        # 预览里多出一张空白纸，打印出来更是白纸一张。
+        if pages and not any(line.strip() for line in lines[start:]):
+            prev = pages[-1]
+            tail = "\n".join(lines[start:])
+            prev.text = f"{prev.text}\n{tail}" if prev.text else tail
+            prev.end_line = n
+            break
+
         cost = 0.0
         end = n
         last_good = -1
@@ -615,6 +651,11 @@ def split_pages(text: str, page_lines: int = PAGE_LINES) -> list[Page]:
         span = _inside_fence(end)
         if span is not None and span[1] > end:
             end = span[1]
+        if end <= start:
+            end = n
+
+        # 页尾别留一个孤零零的标题，它的小节正文全在下一页。
+        end = _pull_heading_back(lines, inside_flags, candidates, start, end)
         if end <= start:
             end = n
 

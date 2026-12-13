@@ -11,21 +11,23 @@
 #
 # 你应该已经随本项目收到了 GNU Affero 通用公共许可证的副本。
 # 如果没有，见 <https://www.gnu.org/licenses/>。
-"""模板的分页存储。
+"""模板的存储。
 
-以前的模板是「一整篇 Markdown，存成一个字符串」。上一版试过用 `---`
-当分页符——能用，但架不住你要记住「这条线是分隔线还是翻页」。
+**现在是「一整篇连续文本」**，存在 settings 表的 `template_text` 里。
 
-现在改成：**页是独立的**。每页一份文本，按顺序存在一个列表里。
-写第一页就是第一页，翻到第二页写就是第二页。中间没有任何记号，
-导出那一刻才拼成一整篇 .md。
+为什么又回到一整篇：上一版把「页」当成了独立的东西——你写第一页就是
+第一页，翻到第二页写就是第二页。可模板本来是一张连续写下来的稿子，
+人写的时候脑子里没有页，页是**排版的结果**。让写的人自己管页，
+等于逼他一边想内容一边猜「这行放不放得下」——上一版就是这么别扭。
 
-存哪：settings 表的 `template_pages`，值是 JSON：
-    {"version": 1, "pages": ["第一页的 markdown", "第二页的 markdown"]}
+现在：正文只有一份，页由 `mdparser.split_pages` 按行数算出来，
+只在画预览和导 PDF 的时候才存在。中间没有任何记号，也没有任何
+「这页该多长」要你决定。
 
-为什么不用新表：页数不会多到要索引、也不会单独查，JSON 一次读写
-就够。新表还得写迁移，而这里连迁移都不需要——老格式读不到就当老数据
-处理，见 load_pages 的兼容分支。
+兼容往下三层（见 load_doc）：
+  1. `template_text`  —— 现在这个
+  2. `template_pages` —— 上一版的「页数组」JSON，拼起来就是一整篇
+  3. `template_content` —— 更早的一整篇纯文本
 """
 
 from __future__ import annotations
@@ -34,6 +36,8 @@ import json
 from typing import Optional
 
 SETTING_KEY = "template_pages"
+TEXT_KEY = "template_text"
+OLD_KEY = "template_content"
 FORMAT_VERSION = 1
 
 
@@ -67,6 +71,36 @@ def save_pages(store, pages: list[str]) -> None:
         "pages": list(pages),
     }
     store.set_setting(SETTING_KEY, json.dumps(payload, ensure_ascii=False))
+
+
+def load_doc(store) -> str:
+    """读出一整篇。读不到就返回空串（调用方自己决定给不给新手稿）。
+
+    按新到老找三层，见模块开头。返回的是**正文**，不含分页信息。
+    """
+    try:
+        raw = store.get_setting(TEXT_KEY, "")
+    except Exception:  # noqa: BLE001
+        raw = ""
+    if isinstance(raw, str) and raw.strip():
+        return raw
+
+    # 上一版：页数组拼起来
+    pages = load_pages(store)
+    if pages:
+        return join_pages(pages)
+
+    # 更早：一整篇纯文本
+    try:
+        old = store.get_setting(OLD_KEY, "")
+    except Exception:  # noqa: BLE001
+        old = ""
+    return old if isinstance(old, str) else ""
+
+
+def save_doc(store, text: str) -> None:
+    """写回一整篇。"""
+    store.set_setting(TEXT_KEY, text or "")
 
 
 def join_pages(pages: list[str]) -> str:
