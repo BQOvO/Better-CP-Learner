@@ -22,9 +22,13 @@
 
 几个必须记住的地方：
 
-1. **纸高不写死 A4 比例**。写死就是裁字——代码块一大，一行都塞不下。
-   取 `max(A4 比例高, 内容高 + 上下边距)`：内容短就是一张完整的 A4，
-   内容长就是一张长一点的纸。宁可纸长，不能丢东西。
+1. **纸的大小以 A4 为基准，跟 PDF 同一套边距**。所见即所得就是这个意思：
+   屏幕上这张纸的版心宽度、上下留白、页脚位置，跟 `pdfexport.py` 打出来
+   的那张完全一致。窗口窄了**不出横向滚动条**，而是整张纸等比缩小
+   （`set_zoom`）——横着拖来拖去看一页纸，用起来比缩小难受得多。
+   缩放是「字号、间距、纸的像素尺寸一起乘」：同一份 HTML、同一串 px
+   全部按系数缩，排版相对关系一个都不变，还是能选中、能滚。默认跟着
+   窗口自动适应，也可以 Ctrl+滚轮手动放大看细节。
 
 2. **纸里的 QTextBrowser 必须关滚动条**。不关的话滚轮滚到纸上会被
    它先吃掉，外面那层再也滚不动——手感像卡住。
@@ -42,7 +46,7 @@ from typing import Optional
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QLabel, QScrollArea, QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget,
 )
 
 from app.core.mdparser import Page, split_pages
@@ -51,51 +55,82 @@ from app.ui.mdrender import MdView
 from app.ui.theme import SIZE, SPACE, P
 from app.ui.widgets.layoututil import clear_layout, flush_deletes
 
-# A4 竖着的高宽比。纸**至少**这么高，短内容也有一整张纸的样子。
-A4_H_OVER_W = 297.0 / 210.0
+# A4 在 96dpi 下的像素尺寸：210mm × 297mm。这是**一比一**的基准，
+# 屏幕上实际画的尺寸 = 这个数 × 当前缩放（见 PaperView.set_zoom）。
+PAPER_W = 794
+PAPER_H = 1123
 
-# 纸的内边距。宽的那边大一点：正文离纸边太近会显得挤。
-PAD_X = 30
-PAD_Y = 26
+# 纸的内边距，一点一点对着 pdfexport.py 的页边距算出来的：
+# 左右 18mm → 68px，上 16mm → 60px，下 20mm → 76px。
+PAD_X = 68
+PAD_TOP = 60
+PAD_BOTTOM = 76
 
-# 纸下面那行页码占多高。
-LABEL_H = 18
+# 页脚带。PDF 把正文区底边往上让出 10mm 画页码（38px），正文排到那儿
+# 就停。屏幕上也留出同样高度的一条带子，页码落在带子中间——这样屏幕
+# 上正文在哪里断，打印出来就在哪里断。
+FOOT_H = 38
+
+# 纸里页码的灰。跟 pdfexport.FOOTER_GRAY 是同一个值，别改一边不改另一
+# 边——屏幕上看到的那行灰就是画到纸上的那行灰。
+PDF_FOOTER_GRAY = "#9a9a9a"
 
 # 纸左右留出多少桌面。**必须有**：纸撑满整个视口宽度的话，左右看不到
 # 一丝底色，一摞纸就读成一整片长条，页跟页的分界只剩上下那道缝。
 DESK_PAD = 18
 
+# 缩放的上下限。再小字就糊成一团，再大一张纸要拖很久才看完。
+MIN_ZOOM = 0.3
+MAX_ZOOM = 2.0
+
 
 class _PageBlock(QWidget):
-    """一张纸 + 下面居中的页码。"""
+    """一张 A4 纸，纸里印着自己的页码，跟导出的 PDF 逐像素对得上。"""
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setObjectName("mdPageBlock")
         self.setStyleSheet("QWidget#mdPageBlock { background: transparent; }")
 
+        # 当前纸的缩放。1.0 = 794×1123 一比一。
+        self._scale = 1.0
+
         lay = QVBoxLayout(self)
         # 左右留出桌面：纸不撑满，页的边界四面都看得见。
-        lay.setContentsMargins(DESK_PAD, 0, DESK_PAD, 0)
+        lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(SPACE.XS)
+
+        self.view = MdView()
+        self.view.set_paper(True)
 
         self.card = QWidget(self)
         self.card.setObjectName("mdPaper")
         inner = QVBoxLayout(self.card)
-        inner.setContentsMargins(PAD_X, PAD_Y, PAD_X, PAD_Y)
         inner.setSpacing(0)
-
-        self.view = MdView(self.card)
-        self.view.set_paper(True)
         inner.addWidget(self.view, 1)
 
-        lay.addWidget(self.card)
+        # 纸里的页码。打印出来的 A4 上就印在这个位置，所以纸上也得有——
+        # 不然「所见即所得」到此为止，纸上有、屏幕没有。
+        self.foot = QLabel("", self.card)
+        self.foot.setAlignment(Qt.AlignHCenter | Qt.AlignVCenter)
+        inner.addWidget(self.foot)
 
-        self.label = QLabel("")
-        self.label.setAlignment(Qt.AlignHCenter | Qt.AlignVCenter)
-        self.label.setFixedHeight(LABEL_H)
-        lay.addWidget(self.label)
+        # 纸是定宽的，视口比它宽的时候得**居中**。QVBoxLayout 里塞一个
+        # 定宽控件，它不会替你居中，会贴着左边——所以横着再包一层，
+        # 两边各一个 stretch 把纸夹在中间。
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+        row.addStretch(1)
+        row.addWidget(self.card)
+        row.addStretch(1)
+        lay.addLayout(row)
 
+        # 纸**下面**不再挂一行页码。查看区底下那条栏已经报了「3 / 12」，
+        # 纸里也印着「3」——纸下面再来一条，同一个数字说三遍。
+        # 这一摞纸之间只留 SPACE.XS 那道缝。
+
+        self.set_scale(1.0)
         self.restyle()
 
     # -- 内容 --------------------------------------------------------------
@@ -104,7 +139,8 @@ class _PageBlock(QWidget):
         self.view.set_markdown(text)
 
     def set_page_number(self, index: int, total: int) -> None:
-        self.label.setText(f"{index + 1} / {total}")
+        # 纸里那个只写数字，跟 PDF 的页脚一致（见 pdfexport._draw_footer）。
+        self.foot.setText(str(index + 1))
 
     def line_offset(self, local_line: int) -> int:
         """这一页里第 local_line 行离纸顶多远（页面内的像素）。"""
@@ -113,21 +149,75 @@ class _PageBlock(QWidget):
     def scroll_to_heading(self, anchor: int) -> None:
         self.view.scroll_to_heading(anchor)
 
+    # -- 缩放 --------------------------------------------------------------
+
+    def scale(self) -> float:
+        return self._scale
+
+    def set_scale(self, scale: float) -> None:
+        """换一个缩放系数：纸的像素尺寸和里面的字号一起乘。
+
+        字号那边传的是 `scale / scaling.current()`——因为渲染时的字号
+        本身已经乘过一次程序缩放了（见 mdrender `_q()`），这里只想要
+        纸和字**同步**，所以先把它除掉，剩下来的正好等于纸的系数。
+        """
+        s = max(MIN_ZOOM, min(MAX_ZOOM, float(scale)))
+        self._scale = s
+        self.view.set_zoom(s / scaling.current())
+
+        pad_x = max(8, int(round(PAD_X * s)))
+        pad_top = max(6, int(round(PAD_TOP * s)))
+        pad_bottom = max(8, int(round(PAD_BOTTOM * s)))
+        foot_h = max(10, int(round(FOOT_H * s)))
+
+        inner = self.card.layout()
+        inner.setContentsMargins(pad_x, pad_top, pad_x, pad_bottom)
+        self.foot.setFixedHeight(foot_h)
+        self.foot.setStyleSheet(
+            f"color: {PDF_FOOTER_GRAY}; "
+            f"font-size: {max(6, round(SIZE.MICRO * s))}px; "
+            f"background: transparent;")
+
+        self.card.setFixedSize(max(80, int(round(PAPER_W * s))),
+                               max(100, int(round(PAPER_H * s))))
+        self.view.setFixedWidth(
+            max(1, int(round(PAPER_W * s)) - 2 * pad_x))
+
     # -- 排版 --------------------------------------------------------------
 
     def fit(self, width: int) -> int:
-        """按宽度把纸撑到该有的高。返回整块（纸 + 页码）的高度。"""
-        w = max(160, int(width))
-        inner_w = max(1, w - 2 * PAD_X - 2)
-        self.view.setFixedWidth(inner_w)
+        """摆好这张纸，返回整块的高度。
+
+        width 只是「别人给我留了多宽」——纸宽是定的，留下的比纸宽就
+        居中。版心宽 = A4 宽 - 左右页边距，跟 PDF 的 `logic_w` 同一个数。
+        """
+        s = self._scale
+        pad_x = max(8, int(round(PAD_X * s)))
+        pad_top = max(6, int(round(PAD_TOP * s)))
+        pad_bottom = max(8, int(round(PAD_BOTTOM * s)))
+        foot_h = max(10, int(round(FOOT_H * s)))
+
+        paper_w = max(80, int(round(PAPER_W * s)))
+        inner_w = max(1, paper_w - 2 * pad_x)
+        if self.view.width() != inner_w:
+            self.view.setFixedWidth(inner_w)
         doc = self.view.document()
         doc.setTextWidth(inner_w)
         content_h = int(doc.size().height()) + 4
-        card_h = max(content_h + 2 * PAD_Y + 2, int(w * A4_H_OVER_W))
-        self.card.setFixedHeight(card_h)
-        total = card_h + SPACE.XS + LABEL_H
-        if self.height() != total:
-            self.setFixedHeight(total)
+        # 版心高：纸高减上下边距，再减页脚那一条（PDF 也是这么让的）。
+        body_h = max(1, int(round(PAPER_H * s)) - pad_top - pad_bottom - foot_h)
+        card_h = (int(round(PAPER_H * s)) if content_h <= body_h
+                  else content_h + pad_top + pad_bottom + foot_h)
+        if (self.card.width() != paper_w or self.card.height() != card_h):
+            self.card.setFixedSize(paper_w, card_h)
+        # 纸比视野窄的时候整块撑满，让布局把它居中；比视野宽就撑到
+        # 纸宽 + 两侧桌面，横向滚动条才有东西可滚。
+        # 桌面那点留白**不跟着缩放**：跟着缩的话自动适应算出的余量会被
+        # 自己吃掉几个像素，纸就比视口宽一点点，底下硬冒一条横向条。
+        need = max(int(width), paper_w + 2 * DESK_PAD)
+        total = card_h
+        if self.width() != need or self.height() != total:
+            self.setFixedSize(need, total)
         return total
 
     def restyle(self) -> None:
@@ -140,23 +230,28 @@ class _PageBlock(QWidget):
         self.card.setStyleSheet(
             f"QWidget#mdPaper {{ background: #ffffff; "
             f"border: 1px solid {border}; border-radius: 2px; }}")
-        self.label.setStyleSheet(
-            f"color: {P.dim2}; font-size: {SIZE.MICRO}px; "
-            f"background: transparent;")
         self.view.restyle()
 
 
 class PaperView(QScrollArea):
-    """一整篇 → 一摞纸。滚轮滚的是这一摞，不是某一张纸。"""
+    """一整篇 → 一摞纸。滚轮滚的是这一摞，不是某一张纸。
+
+    横向：纸默认按窗口宽度**等比缩放**，缩到整张纸看得见，不出横向
+    滚动条。谁真想凑近看细节，Ctrl+滚轮放大（那时候才会横着拖）。
+    """
 
     # 当前落在第几页（从 0 数）
     page_changed = Signal(int)
+    # 缩放变了（自动适应或手动），参数是新的系数
+    zoom_changed = Signal(float)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setWidgetResizable(True)
         self.setFrameShape(QScrollArea.NoFrame)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        # 平时纸是缩到刚刚好的，不会横着溢出去；只有手动放大到超过
+        # 视口宽度才需要拖。所以是 AsNeeded 而不是永远开着。
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
 
         self._host = QWidget()
         self._host.setObjectName("mdPapers")
@@ -174,6 +269,11 @@ class PaperView(QScrollArea):
         self._text: Optional[str] = None
         self._laying = False
 
+        # 缩放。`_manual` 是用户自己定的（Ctrl+滚轮），非 None 时就不再
+        # 跟着窗口自动适应了——不然他刚放大，窗口一动就弹回去。
+        self._zoom = 1.0
+        self._manual: Optional[float] = None
+
         # 改宽度要重算每一张纸的高度。resizeEvent 里直接算是可以的，
         # 但算完会改动滚动条，滚动条一变宽度又变——绕一小圈。
         # 用 0ms 的定时器推到事件循环末尾，一圈就收敛了。
@@ -183,6 +283,65 @@ class PaperView(QScrollArea):
         self._fit_timer.timeout.connect(self._relayout)
 
         self.verticalScrollBar().valueChanged.connect(self._on_scrolled)
+
+    # -- 缩放 --------------------------------------------------------------
+
+    def zoom(self) -> float:
+        return self._zoom
+
+    def set_zoom(self, zoom: Optional[float]) -> None:
+        """定缩放。传 None 表示「跟着窗口自动适应」。
+
+        自动适应算的是「A4 缩到刚好塞进视口宽度」的那个系数，再留一
+        点点桌面（两侧加起来约 24px），纸的边才看得出来。
+        """
+        self._manual = None if zoom is None else max(MIN_ZOOM, min(MAX_ZOOM,
+                                                                  float(zoom)))
+        self._apply_zoom()
+        self._relayout()
+
+    def zoom_in(self) -> None:
+        self._step_zoom(1.1)
+
+    def zoom_out(self) -> None:
+        self._step_zoom(1 / 1.1)
+
+    def _step_zoom(self, factor: float) -> None:
+        self.set_zoom(self._zoom * factor)
+
+    def _auto_zoom(self) -> float:
+        """让整张纸刚好塞进视口宽度的缩放。
+
+        留的是**基准**桌面宽度（2×DESK_PAD），不是缩放后的——纸算出来的
+        宽乘上缩放，再把桌面也按同一系数乘一遍，两边加起来的余量刚好
+        少一点点，横向滚动条就不会冒出来。以前按 12px 硬留，结果自动
+        适应之后还差二十几像素，底下莫名其妙多一条横向条。
+        """
+        avail = self.viewport().width() - 2 * DESK_PAD - 2
+        if avail <= 40:
+            return 1.0
+        return max(MIN_ZOOM, min(MAX_ZOOM, avail / float(PAPER_W)))
+
+    def _apply_zoom(self) -> None:
+        z = self._manual if self._manual is not None else self._auto_zoom()
+        z = max(MIN_ZOOM, min(MAX_ZOOM, z))
+        if abs(z - self._zoom) > 1e-4:
+            self._zoom = z
+            for blk in self._blocks:
+                blk.set_scale(z)
+            self.zoom_changed.emit(z)
+        elif not self._blocks:
+            self._zoom = z
+
+    def wheelEvent(self, e) -> None:  # noqa: N802
+        # Ctrl+滚轮缩放，跟浏览器、编辑器一个手势。
+        if e.modifiers() & Qt.ControlModifier:
+            dy = e.angleDelta().y()
+            if dy:
+                self._step_zoom(1.1 if dy > 0 else 1 / 1.1)
+                e.accept()
+                return
+        super().wheelEvent(e)
 
     # -- 内容 --------------------------------------------------------------
 
@@ -279,7 +438,8 @@ class PaperView(QScrollArea):
         except (IndexError, AttributeError):  # noqa: BLE001
             off = 0
         self.verticalScrollBar().setValue(
-            max(0, blk.y() + PAD_Y + off - SPACE.MD))
+            max(0, blk.y() + int(round(PAD_TOP * blk.scale())) + off
+                - SPACE.MD))
 
     # -- 内部 --------------------------------------------------------------
 
@@ -292,6 +452,9 @@ class PaperView(QScrollArea):
         self._lay.addStretch(1)
         for pg in pages:
             blk = _PageBlock(self._host)
+            # 新造的纸是 1.0，得立刻跟上当前缩放——否则重建的那一下
+            # 会看到一摞「原尺寸纸」闪过去。
+            blk.set_scale(self._zoom)
             blk.set_text(pg.text)
             # 插在最后那个 stretch 之前
             self._lay.insertWidget(self._lay.count() - 1, blk)
@@ -310,11 +473,11 @@ class PaperView(QScrollArea):
             w = self.viewport().width()
             if w <= 0:
                 return
-            # 纸自己能用的宽度 = 视口减掉两侧的桌面。直接拿视口宽度去
-            # fit，纸会被排得比放它的槽宽一截，右边就被切掉了。
-            w = max(160, w - 2 * DESK_PAD)
             bar = self.verticalScrollBar()
             keep = bar.value()
+            # 先定缩放，再按缩放后的纸算高度——顺序反过来的话，纸是
+            # 上一轮的尺寸，总共高就估错，滚动条会跳一下。
+            self._apply_zoom()
             for blk in self._blocks:
                 blk.fit(w)
             # 重排会让总高变，尽量停在原来看的地方

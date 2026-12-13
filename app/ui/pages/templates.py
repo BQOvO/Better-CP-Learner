@@ -39,11 +39,12 @@ from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QMessageBox,
-    QPlainTextEdit, QPushButton, QSplitter, QVBoxLayout, QWidget,
+    QPlainTextEdit, QPushButton, QSpinBox, QSplitter, QVBoxLayout, QWidget,
 )
 
 from app.core import mdexport as X
 from app.core import mdpages
+from app.core.mdparser import PAGE_BREAK
 from app.ui.paperview import PaperView
 from app.ui.state import AppState
 from app.ui.theme import CONTROL, RADIUS, SIZE, SPACE, P
@@ -98,6 +99,36 @@ def _heading_lines(text: str) -> list[tuple[int, int, str]]:
             if body:
                 out.append((i, len(hm.group(2)), body))
     return out
+
+def _fence_exit(text: str, pos: int) -> int:
+    """光标落在 ``` 围栏里的时候，返回围栏外面那一行的开头。
+
+    分页符是给正文分段用的，塞进代码块中间只会把一段 cpp 劈成两半，
+    连语法高亮都跟着断。光标不在围栏里就原样返回 `pos`。
+    """
+    fence = ""
+    open_at = -1
+    line_start = 0
+    for raw in (text or "").split("\n"):
+        line_end = line_start + len(raw)
+        s = raw.strip()
+        if fence:
+            if s.startswith(fence) and set(s) <= {fence[0]}:
+                # 找到收尾围栏。光标还没走过去，就挪到它后面。
+                if open_at <= pos <= line_end:
+                    return min(line_end + 1, len(text))
+                fence = ""
+        else:
+            m = re.match(r"^(`{3,}|~{3,})", s)
+            if m:
+                fence = m.group(1)
+                open_at = line_start
+        line_start = line_end + 1
+    # 围栏一直没关：整篇剩下来都是代码，末尾直接断页
+    if fence and pos >= open_at:
+        return len(text)
+    return pos
+
 
 STARTER = """# 赛场速查
 
@@ -587,6 +618,8 @@ class TemplatesPage(QWidget):
              ("table", "表格", "table"),
              ("link", "链接  [文字](地址)", "link"),
              ("image", "图片  ![说明](地址)", "image"),
+             ("page", "分页符：光标处强制换一页（连按两次 = 留一整张空白页）"
+                      "  Ctrl+Enter", "pagebreak"),
              ("hr", "分隔线  ---", "hr")],
         ]
 
@@ -618,6 +651,7 @@ class TemplatesPage(QWidget):
             "codeblock": self._insert_codeblock,
             "table": self._insert_table,
             "hr": lambda: self._insert_block("\n---\n"),
+            "pagebreak": self._insert_pagebreak,
             "link": self._insert_link,
             "image": self._insert_image,
         }
@@ -733,6 +767,7 @@ class TemplatesPage(QWidget):
         self.preview = PaperView()
         # 点预览正文里的标题锚点（如果有人写了 #h0 这种链接）也跟过去
         self.preview.page_changed.connect(self._on_preview_page)
+        self.preview.zoom_changed.connect(self._on_preview_zoom)
         pv.addWidget(self.preview, 1)
         pv.addWidget(self._build_pager())
 
@@ -760,13 +795,12 @@ class TemplatesPage(QWidget):
         """
 
     def _build_pager(self) -> QWidget:
-        """预览底下那条页码栏。
+        """预览底下那条页码栏：上一页 / 页码框 / 总页数 / 下一页。
 
-        页是排出来的，不是管出来的 —— 所以这里**没有**加页、删页、
-        上下翻页那几个按钮。剩下的是「我在第几页」和「点这个数跳过去」。
-
-        为什么还留一条栏：长篇滚起来十几张纸，光靠眼睛找「第二部分
-        在哪」很费劲。一排数字是这张纸上唯一还在的导航。
+        页是排出来的，不是管出来的——所以这里没有加页、删页，只有
+        「翻」和「跳」。以前是一页一个页签按钮，十几页就折成两行，
+        要翻到第 9 页得先数；换成一个能敲的框，想跳第几页就敲几，
+        回车就过去。
         """
         bar = QWidget()
         bar.setObjectName("mdPager")
@@ -775,19 +809,117 @@ class TemplatesPage(QWidget):
         lay.setContentsMargins(0, SPACE.XS, 0, 0)
         lay.setSpacing(SPACE.XS)
 
-        # 页签：一页一个，页多了自动缩小字号、靠 FlowBar 折行。
-        self._page_bar = FlowBar(hgap=4, vgap=4)
-        self._page_bar.setStyleSheet("background: transparent;")
-        self._page_bar.setMinimumHeight(22)
-        lay.addWidget(self._page_bar, 1)
+        self._prev_btn = QPushButton("‹")
+        self._prev_btn.setToolTip("上一页")
+        self._prev_btn.setCursor(Qt.PointingHandCursor)
+        self._prev_btn.setFocusPolicy(Qt.NoFocus)
+        self._prev_btn.setFixedSize(24, 22)
+        self._prev_btn.setStyleSheet(self._pager_btn_qss())
+        self._prev_btn.clicked.connect(lambda: self._goto_page(self._page - 1))
+        lay.addWidget(self._prev_btn)
 
-        self.page_label = QLabel("1 / 1")
+        # 页码框：显示当前页，也能直接敲。不设上下箭头——翻页有按钮，
+        # 这个小框只负责「显示 + 跳」。
+        self.page_spin = QSpinBox()
+        self.page_spin.setToolTip("跳到第几页，回车确认")
+        self.page_spin.setRange(1, 1)
+        self.page_spin.setButtonSymbols(QSpinBox.NoButtons)
+        self.page_spin.setAlignment(Qt.AlignCenter)
+        self.page_spin.setFixedSize(46, 22)
+        self.page_spin.setStyleSheet(self._spin_qss())
+        # 只认回车和失焦，别一边敲一边跳（敲「12」的时候先跳到 1）。
+        self.page_spin.editingFinished.connect(self._on_page_typed)
+        lay.addWidget(self.page_spin)
+
+        self.page_label = QLabel("/ 1")
         self.page_label.setStyleSheet(
             f"color:{P.dim2}; font-size:{SIZE.MICRO}px; "
             f"background:transparent;")
         lay.addWidget(self.page_label)
 
+        self._next_btn = QPushButton("›")
+        self._next_btn.setToolTip("下一页")
+        self._next_btn.setCursor(Qt.PointingHandCursor)
+        self._next_btn.setFocusPolicy(Qt.NoFocus)
+        self._next_btn.setFixedSize(24, 22)
+        self._next_btn.setStyleSheet(self._pager_btn_qss())
+        self._next_btn.clicked.connect(lambda: self._goto_page(self._page + 1))
+        lay.addWidget(self._next_btn)
+
+        lay.addStretch(1)
+
+        # 缩放。纸是 A4，这一栏通常比纸窄——以前是出横向滚动条，左右
+        # 拖着看一页纸，用起来很难受。现在默认按窗口宽度自动适应，
+        # 想凑近看就点「+」或者 Ctrl+滚轮，点「适应」回到自动。
+        self._zoom_out_btn = QPushButton("−")
+        self._zoom_out_btn.setToolTip("缩小（Ctrl+滚轮也可以）")
+        self._zoom_out_btn.setCursor(Qt.PointingHandCursor)
+        self._zoom_out_btn.setFocusPolicy(Qt.NoFocus)
+        self._zoom_out_btn.setFixedSize(24, 22)
+        self._zoom_out_btn.setStyleSheet(self._pager_btn_qss())
+        self._zoom_out_btn.clicked.connect(self.preview.zoom_out)
+        lay.addWidget(self._zoom_out_btn)
+
+        self.zoom_label = QPushButton("100%")
+        self.zoom_label.setToolTip("点一下回到「适应宽度」")
+        self.zoom_label.setCursor(Qt.PointingHandCursor)
+        self.zoom_label.setFocusPolicy(Qt.NoFocus)
+        self.zoom_label.setFixedSize(46, 22)
+        self.zoom_label.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent;
+                border: 1px solid transparent;
+                color: {P.dim2};
+                font-size: {SIZE.MICRO}px;
+                padding: 0;
+            }}
+            QPushButton:hover {{
+                color: {P.txt};
+                border-color: {P.line};
+                border-radius: {RADIUS.XS}px;
+            }}
+        """)
+        self.zoom_label.clicked.connect(self._fit_preview_zoom)
+        lay.addWidget(self.zoom_label)
+
+        self._zoom_in_btn = QPushButton("+")
+        self._zoom_in_btn.setToolTip("放大（Ctrl+滚轮也可以）")
+        self._zoom_in_btn.setCursor(Qt.PointingHandCursor)
+        self._zoom_in_btn.setFocusPolicy(Qt.NoFocus)
+        self._zoom_in_btn.setFixedSize(24, 22)
+        self._zoom_in_btn.setStyleSheet(self._pager_btn_qss())
+        self._zoom_in_btn.clicked.connect(self.preview.zoom_in)
+        lay.addWidget(self._zoom_in_btn)
+
         return bar
+
+    def _fit_preview_zoom(self) -> None:
+        """把预览缩放交回「自动适应宽度」，并刷新那个百分比。"""
+        self.preview.set_zoom(None)
+        self._refresh_zoom_label()
+
+    def _refresh_zoom_label(self) -> None:
+        lbl = getattr(self, "zoom_label", None)
+        if lbl is None:
+            return
+        lbl.setText(f"{self.preview.zoom() * 100:.0f}%")
+
+    def _on_preview_zoom(self, _zoom: float) -> None:
+        self._refresh_zoom_label()
+
+    def _spin_qss(self) -> str:
+        return f"""
+            QSpinBox {{
+                background: {P.panel};
+                border: 1px solid {P.line};
+                border-radius: {RADIUS.XS}px;
+                color: {P.txt};
+                font-size: {SIZE.MICRO}px;
+                padding: 0;
+            }}
+            QSpinBox:hover {{ border-color: {P.hover_line}; }}
+            QSpinBox:focus {{ border-color: {P.accent}; }}
+        """
 
     def _pager_btn_qss(self) -> str:
         return f"""
@@ -806,35 +938,6 @@ class TemplatesPage(QWidget):
             }}
             QPushButton:disabled {{
                 color: {P.line}; border-color: {P.line2};
-            }}
-        """
-
-    def _page_chip_qss(self, active: bool) -> str:
-        """页签样式。当前的用主色实心，其余描边。"""
-        if active:
-            return f"""
-                QPushButton {{
-                    background: {P.accent};
-                    border: 1px solid {P.accent};
-                    border-radius: {RADIUS.XS}px;
-                    color: #ffffff;
-                    font-size: {SIZE.MICRO}px;
-                    padding: 0 8px;
-                }}
-            """
-        return f"""
-            QPushButton {{
-                background: transparent;
-                border: 1px solid {P.line};
-                border-radius: {RADIUS.XS}px;
-                color: {P.dim};
-                font-size: {SIZE.MICRO}px;
-                padding: 0 8px;
-            }}
-            QPushButton:hover {{
-                background: {P.panel2};
-                border-color: {P.hover_line};
-                color: {P.txt};
             }}
         """
 
@@ -891,36 +994,24 @@ class TemplatesPage(QWidget):
             self.editor.centerCursor()
 
     def _rebuild_pager(self) -> None:
-        """按预览算出来的页重建页码条。"""
-        if not hasattr(self, "_page_bar"):
+        """按预览算出来的页刷新页码条。
+
+        页码条现在是「上一页 / 框 / 下一页」，不随页数长短变形，
+        所以这里只更新范围，不用删了重建。
+        """
+        spin = getattr(self, "page_spin", None)
+        if spin is None:
             return
-        # FlowBar 不是 QLayout，clear_layout 用不了（它会去调 count()）。
-        # 这里逐个 setParent(None) 再 deleteLater，跟 clear_layout 的
-        # 做法一致，然后立刻把删除事件执行掉——不然页数一变就攒下
-        # 一堆看不见的按钮。
-        for w in list(self._page_bar._items):
-            w.setParent(None)
-            w.hide()
-            w.deleteLater()
-        self._page_bar._items.clear()
-        self._page_bar.setFixedHeight(22)
-        flush_deletes()
-
-        total = len(self._pages)
-        self._page = min(max(1, self._page), max(1, total))
-
-        for i, pg in enumerate(self._pages):
-            label = mdpages.page_label(i, total, pg.title)
-            btn = QPushButton(label)
-            btn.setToolTip(f"第 {i + 1} 页：{pg.title or '（空页）'}")
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.setFocusPolicy(Qt.NoFocus)
-            btn.setFixedHeight(22)
-            btn.setStyleSheet(self._page_chip_qss(i + 1 == self._page))
-            btn.clicked.connect(lambda _=False, p=i + 1: self._goto_page(p))
-            self._page_bar.add(btn)
-
-        self.page_label.setText(f"{self._page} / {max(1, total)}")
+        total = max(1, len(self._pages))
+        self._page = min(max(1, self._page), total)
+        spin.blockSignals(True)
+        try:
+            spin.setRange(1, total)
+            spin.setValue(self._page)
+        finally:
+            spin.blockSignals(False)
+        self.page_label.setText(f"/ {total}")
+        self._mark_current_chip()
 
     def _goto_page(self, page: int) -> None:
         """跳到第 page 页（从 1 数）。"""
@@ -937,29 +1028,53 @@ class TemplatesPage(QWidget):
             # 「当前是第几页」以我们要求的那一页为准。
             self._page = page
             self._mark_current_chip()
-            self.page_label.setText(f"{self._page} / {total}")
             # 左边也跟着滚到这一页的头，不然点完页码还得自己找位置。
             self._scroll_editor_to_line(self._pages[page - 1].start_line)
         finally:
             self._syncing = False
         self.editor.setFocus()
 
-    def _mark_current_chip(self) -> None:
-        """只改页码块的高亮，不重建——重建会把正在点的按钮删掉。"""
-        if not hasattr(self, "_page_bar"):
+    def _on_page_typed(self) -> None:
+        """页码框敲完回车 / 失焦：跳到那一页。"""
+        spin = getattr(self, "page_spin", None)
+        if spin is None:
             return
-        for i, w in enumerate(self._page_bar._items):
-            if isinstance(w, QPushButton):
-                w.setStyleSheet(self._page_chip_qss(i + 1 == self._page))
+        want = int(spin.value())
+        if want != self._page:
+            self._goto_page(want)
+
+    def _mark_current_chip(self) -> None:
+        """刷新页码框、翻页按钮的可用状态。"""
+        total = max(1, len(self._pages))
+        spin = getattr(self, "page_spin", None)
+        if spin is not None:
+            spin.blockSignals(True)
+            try:
+                spin.setRange(1, total)
+                spin.setValue(self._page)
+            finally:
+                spin.blockSignals(False)
+        if hasattr(self, "page_label"):
+            self.page_label.setText(f"/ {total}")
+        prev = getattr(self, "_prev_btn", None)
+        nxt = getattr(self, "_next_btn", None)
+        if prev is not None:
+            prev.setEnabled(self._page > 1)
+        if nxt is not None:
+            nxt.setEnabled(self._page < total)
 
     def _on_preview_page(self, index: int) -> None:
-        """预览自己滚到了第 index 页（从 0 数）。跟着动编辑区。"""
+        """预览自己滚到了第 index 页（从 0 数）。跟着动编辑区。
+
+        装内容、程序带着滚的时候一律不理：那会儿纸还没排好，每张纸的
+        `y()` 都是 0，`current_page()` 会报最后一页——真当成「他翻到
+        第 2 页」记下来，页码框一打开就指着 2，可底下的纸还停在第一页。
+        这几步里 `_page` 由调用的那一方自己定。
+        """
+        if self._syncing or self._loading:
+            return
         self._page = int(index) + 1
         self._mark_current_chip()
-        total = max(1, len(self._pages))
-        self.page_label.setText(f"{self._page} / {total}")
-        if self._syncing:
-            return
         # 人滚的是预览，编辑区跟着滚到同一页的头——但不抢光标，
         # 光标在哪是他自己放的地方。
         pg = self._pages[index] if 0 <= index < len(self._pages) else None
@@ -1072,6 +1187,10 @@ class TemplatesPage(QWidget):
             (QKeySequence("Ctrl+B"), lambda: self._wrap("**", "**")),
             (QKeySequence("Ctrl+I"), lambda: self._wrap("*", "*")),
             (QKeySequence("Ctrl+`"), lambda: self._wrap("`", "`")),
+            # Ctrl+Enter：这里插一个分页符。挑这个键是因为它在笔记程序里
+            # 本来就是「另起一页/另起一节」的通用手势。
+            (QKeySequence("Ctrl+Return"), self._insert_pagebreak),
+            (QKeySequence("Ctrl+Enter"), self._insert_pagebreak),
             (QKeySequence.Undo, lambda: self.editor.undo()),
             (QKeySequence.Redo, lambda: self.editor.redo()),
         ):
@@ -1489,6 +1608,39 @@ class TemplatesPage(QWidget):
             cur.endEditBlock()
             pos = cur.position() - 5
             cur.setPosition(max(0, pos))
+        self.editor.setTextCursor(cur)
+        self.editor.setFocus()
+
+    def _insert_pagebreak(self) -> None:
+        """在光标处插一个强制分页符。
+
+        插进去的是 `<!-- pagebreak -->` 这一行 HTML 注释——标准 Markdown
+        的一部分，导出的 .md 在 GitHub、Typora 里不会露出来，而本程序的
+        切页器和 PDF 导出都认它（见 mdparser.PAGE_BREAK）。
+
+        光标在 ``` 围栏里的时候，分页符不往代码里塞（那会把一段 cpp 从
+        中间劈开，代码块的语法高亮也跟着断），而是挪到这段代码块的末尾。
+        """
+        cur = self.editor.textCursor()
+        doc = self.editor.document()
+        text = doc.toPlainText()
+        pos = cur.position()
+
+        # 光标在围栏中间就跟着围栏走到它外面；在那儿插分页符没用。
+        pos = _fence_exit(text, pos)
+
+        # 分页符得**独占一行**，不然它会被当成正文里的注释、粘在段落里。
+        # 前后缺换行就补上；顶到文首/文末的时候少补一个。
+        before = text[:pos]
+        after = text[pos:]
+        head = "" if (not before or before.endswith("\n")) else "\n"
+        # 后面紧跟着空行就不用再补——省得每插一次都留一片空白。
+        tail = "" if (not after or after.startswith("\n")) else "\n"
+
+        cur.setPosition(pos)
+        cur.beginEditBlock()
+        cur.insertText(f"{head}{PAGE_BREAK}{tail}")
+        cur.endEditBlock()
         self.editor.setTextCursor(cur)
         self.editor.setFocus()
 

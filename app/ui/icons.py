@@ -385,13 +385,14 @@ def _draw_page(p: QPainter, c: QColor) -> None:
     """
     p.setBrush(Qt.NoBrush)
     # 后一张纸：只画右上角露出来的那一截
-    p.setPen(_pen(c, 1.4))
-    p.drawRoundedRect(QRectF(5.6, 4.4, 8.8, 10.4), 1.6, 1.6)
-    # 前一张纸：盖住左下大半
-    p.setBrush(c)
-    p.setPen(Qt.NoPen)
-    p.drawRoundedRect(QRectF(3.0, 5.4, 8.8, 10.4), 1.6, 1.6)
-    # 前一张纸上挖两道浅色横线，像一页的内容
+    p.setPen(_pen(c, 1.3))
+    p.drawRoundedRect(QRectF(6.0, 3.6, 8.2, 10.4), 1.5, 1.5)
+    # 前一张纸：也走描边。整块填色在小尺寸下会糊成一个黑方片，
+    # 跟旁边的图片按钮分不出来——两页纸得是两张，不是一坨。
+    p.drawRoundedRect(QRectF(2.6, 5.6, 8.2, 10.4), 1.5, 1.5)
+    # 前一张纸上只留一道横线：18px 下再画第二道就糊成黑块了
+    p.setPen(_pen(c, 1.0, cap=Qt.FlatCap))
+    p.drawLine(QPointF(4.3, 9.0), QPointF(9.1, 9.0))
     p.setBrush(Qt.NoBrush)
 
 

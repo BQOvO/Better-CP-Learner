@@ -65,6 +65,32 @@ HEAD_PX = {1: 26, 2: 20.5, 3: 16.5, 4: 14.6, 5: 13.4, 6: 13.0}
 # 用一个模块级的计数器 + 上下文管理器，调用点一处都不用动。
 _FORCE_LIGHT = 0
 
+# 纸的缩放。预览那一栏窄的时候把整张纸等比缩下来，而不是出横向滚动条。
+#
+# 为什么不缩放控件、非要改字号：Qt 的 QWidget 没有变换矩阵，真要「画小一点」
+# 只有截成图或者塞进 QGraphicsScene 缩放——前者字一放大就糊，后者选不中
+# 文字、滚轮也不好管。改字号是同一份 HTML、同一串 px 全乘一个系数，
+# 排版相对关系一个都不变（行宽、段距、代码块的边距都是按比例缩的），
+# 所以看起来就是「整张纸缩小了」，还是能选、能滚。
+_ZOOM = 1.0
+
+
+@contextlib.contextmanager
+def paper_zoom(zoom: float):
+    """在这个 with 里面渲染的东西，所有尺寸再乘一个缩放系数。"""
+    global _ZOOM
+    prev = _ZOOM
+    _ZOOM = max(0.05, float(zoom))
+    try:
+        yield
+    finally:
+        _ZOOM = prev
+
+
+def _q() -> float:
+    """当前该用的尺寸系数：程序缩放 × 纸的缩放。"""
+    return scaling.current() * _ZOOM
+
 
 @contextlib.contextmanager
 def forced_light():
@@ -150,6 +176,7 @@ class MdView(QTextBrowser):
         self._text = ""
         self._blocks: list[Block] = []
         self._paper = False
+        self._zoom = 1.0
         # 页内锚点链接（href="#h0"）我们自己接管：Qt 也会跳，但我们
         # 还要知道「点了第几个标题」——这样能把编辑器的光标一起带过去。
         self.setOpenLinks(False)
@@ -263,24 +290,40 @@ class MdView(QTextBrowser):
     def _repaint(self) -> None:
         bar = self.verticalScrollBar()
         keep = bar.value()
-        self.document().setDefaultFont(self._base_font())
-        if self._paper:
-            with forced_light():
-                html = render_html(self._blocks)
-            # 纸是白的。里面的文字按浅色配色，所以底色也得是白的，
-            # 否则深色主题下就是白字白纸。
-            html = html.replace(
-                'background:transparent;', 'background:#ffffff;', 1)
-            self.setHtml(html)
-        else:
-            self.setHtml(render_html(self._blocks))
+        with paper_zoom(self._zoom):
+            self.document().setDefaultFont(self._base_font())
+            if self._paper:
+                with forced_light():
+                    html = render_html(self._blocks)
+                # 纸是白的。里面的文字按浅色配色，所以底色也得是白的，
+                # 否则深色主题下就是白字白纸。
+                html = html.replace(
+                    'background:transparent;', 'background:#ffffff;', 1)
+                self.setHtml(html)
+            else:
+                self.setHtml(render_html(self._blocks))
         # setHtml 会把滚动位置弹回顶上。写东西的时候预览自己往上跳，
         # 体验非常糟——尤其是边写边看、光标在文档中段的时候。
         bar.setValue(keep)
 
+    def set_zoom(self, zoom: float) -> None:
+        """改变这份预览的字号系数（1.0 = 一比一）。
+
+        只重画内容，不动控件大小——纸的像素尺寸由外面算（paperview
+        按 zoom 缩纸），这里只管把字和间距一起缩。
+        """
+        z = max(0.2, min(3.0, float(zoom)))
+        if abs(z - self._zoom) < 1e-4:
+            return
+        self._zoom = z
+        self._repaint()
+
+    def zoom(self) -> float:
+        return self._zoom
+
     def _base_font(self) -> QFont:
         f = QFont("Microsoft YaHei UI")
-        f.setPixelSize(max(1, int(round(BODY_PX * scaling.current()))))
+        f.setPixelSize(max(1, int(round(BODY_PX * scaling.current() * self._zoom))))
         return f
 
 
@@ -296,7 +339,7 @@ def heading_anchor(index: int) -> str:
 
 def render_html(blocks: list[Block]) -> str:
     """Block 列表 -> 一段带内联样式的 HTML。"""
-    q = scaling.current()
+    q = _q()
     body_px = BODY_PX * q
     mono_px = MONO_PX * q
     tn = _tone()
@@ -350,7 +393,7 @@ def render_html(blocks: list[Block]) -> str:
 
 
 def _render_block(b: Block) -> str:
-    q = scaling.current()
+    q = _q()
     tn = _tone()
     body_px = BODY_PX * q
     mono_px = MONO_PX * q
@@ -494,7 +537,7 @@ def _code_html(b: Block) -> str:
 
 
 def _render_table(b: Block, body_px: float) -> str:
-    q = scaling.current()
+    q = _q()
     tn = _tone()
     ncol = max((len(r) for r in b.rows), default=1) or 1
 
@@ -528,7 +571,7 @@ def _render_table(b: Block, body_px: float) -> str:
 
 def _inline(spans: list[Span]) -> str:
     """把一组 span 拼成 HTML。"""
-    q = scaling.current()
+    q = _q()
     tn = _tone()
     mono_px = MONO_PX * q
 

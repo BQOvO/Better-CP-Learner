@@ -131,6 +131,20 @@ _IMAGE_RE = re.compile(
 _AUTOLINK_RE = re.compile(r"<(https?://[^>\s]+)>")
 _URL_RE = re.compile(r"(?<![\w(])(https?://[^\s<>)\]]+)")
 
+# 分页符：一行光秃秃的 `<!-- pagebreak -->`。
+#
+# 为什么用 HTML 注释而不是 `\newpage` 或者 `---`：
+#   - `---` 已经是分隔线了，拿它当分页，一篇里所有分隔线都会变成翻页；
+#   - `\newpage` 是 LaTeX 的写法，导出的 .md 给别人看就是四个怪字符；
+#   - HTML 注释是标准 Markdown 的一部分，GitHub、Typora 都会当它不存在，
+#     所以带着它导出**也不会**在别人那里露出来。
+#
+# 它只在两个地方有事：切页时强制断开，以及编辑器里画那条分页虚线。
+PAGE_BREAK = "<!-- pagebreak -->"
+_PAGE_BREAK_RE = re.compile(r"^\s*<!--\s*pagebreak\s*-->\s*$", re.I)
+# 一般的整行 HTML 注释，解析时直接跳过（不显示成正文）。
+_COMMENT_RE = re.compile(r"^\s*<!--.*?-->\s*$")
+
 
 def _split_inline(text: str, flags: int = 0,
                   href: str = "") -> list[Span]:
@@ -259,6 +273,13 @@ def parse(text: str, quote_level: int = 0) -> list[Block]:
 
     while i < n:
         line = lines[i]
+
+        # 整行 HTML 注释：解析器本来不认 HTML，但分页符（以及以后可能加的
+        # 别的东西）就是靠这种写法藏的。不当它不存在，预览里就会平白多
+        # 一行 `<!-- pagebreak -->`。
+        if _COMMENT_RE.match(line):
+            i += 1
+            continue
 
         # 空行
         if not line.strip():
@@ -412,6 +433,7 @@ def parse(text: str, quote_level: int = 0) -> list[Block]:
                 _FENCE_RE.match(l2) or _HEADING_RE.match(l2)
                 or _HR_RE.match(l2) or _QUOTE_RE.match(l2)
                 or _UL_RE.match(l2) or _OL_RE.match(l2)
+                or _COMMENT_RE.match(l2)
                 or ("|" in l2 and i + 1 < n and _TABLE_SEP_RE.match(lines[i + 1]))
             ):
                 break
@@ -603,6 +625,9 @@ def split_pages(text: str, page_lines: int = PAGE_LINES) -> list[Page]:
     n = len(lines)
     inside_flags = _fence_flags(lines)
     candidates = set(_break_candidates(lines))
+    # 手写分页符。代码块里的那一行不算——围栏里的一切都是字面量。
+    forced = {i for i in range(n)
+              if not inside_flags[i] and _PAGE_BREAK_RE.match(lines[i])}
     # 每个围栏代码块的 [起, 止)。断页点绝不允许落进块内部。
     fences = _fence_block_spans(lines)
 
@@ -626,11 +651,31 @@ def split_pages(text: str, page_lines: int = PAGE_LINES) -> list[Page]:
             prev.end_line = n
             break
 
+        # 连着两个分页符 = 中间那一页是**故意留白**的（以后补写）。
+        # 断页时已经把注释行留在上一页末尾，所以走到这儿还看见分页符，
+        # 说明它是紧跟在上一个分页符后面的，前一张纸后面就该空一页。
+        # 文首那一个不算：它前面根本没有内容可断，当成空行去掉。
+        if start in forced:
+            if pages:
+                pages.append(Page(text="", blocks=[],
+                                  start_line=start, end_line=start + 1,
+                                  title=_page_title([], len(pages))))
+            start += 1
+            continue
+
         cost = 0.0
         end = n
         last_good = -1
+        # 这一段里**手工分页**的位置。有就优先用：人写下的分页是命令，
+        # 不是建议——自动排版不许越过它去凑页数。
+        forced_end = -1
         i = start
         while i < n:
+            if i > start and i in forced:
+                # 断在分页符**之后**：那行注释本身留在上一页末尾，
+                # 它渲染出来是空的，新的一页从它下一行干净地开始。
+                forced_end = i + 1
+                break
             line_cost = _unit_cost(lines[i])
             if cost + line_cost > page_lines and i > start:
                 if i in candidates:
@@ -641,21 +686,28 @@ def split_pages(text: str, page_lines: int = PAGE_LINES) -> list[Page]:
                 last_good = i
             i += 1
 
-        if i < n:
+        if forced_end > start:
+            end = forced_end
+        elif i < n:
             end = last_good if last_good > start else i
         if end <= start:
             end = min(start + 1, n)
 
         # 兜底：断点落在代码块中间就推到块尾。宁可这一页长一点，
         # 也不能让预览里出现半截围栏。
-        span = _inside_fence(end)
-        if span is not None and span[1] > end:
-            end = span[1]
+        # 手工分页不在这条规则下：人都写到 `<!-- pagebreak -->` 了，
+        # 就别再替他挪。
+        if not (forced_end > start):
+            span = _inside_fence(end)
+            if span is not None and span[1] > end:
+                end = span[1]
         if end <= start:
             end = n
 
         # 页尾别留一个孤零零的标题，它的小节正文全在下一页。
-        end = _pull_heading_back(lines, inside_flags, candidates, start, end)
+        if not (forced_end > start):
+            end = _pull_heading_back(
+                lines, inside_flags, candidates, start, end)
         if end <= start:
             end = n
 
@@ -704,6 +756,10 @@ _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 def stats(text: str) -> tuple[int, int]:
     """(字数, 行数)。中文按字算，英文按词算，这是写作时最常用的口径。"""
     src = text or ""
+    # 分页符这类「藏起来的」注释不算字。不然每插一个分页符，底下的
+    # 字数就凭空多两个，看着像写了东西。
+    src = "\n".join("" if _COMMENT_RE.match(l) else l
+                    for l in src.split("\n"))
     cjk = len(_CJK_RE.findall(src))
     # 去掉中文和 markdown 标记后剩下的按空格切词
     rest = _CJK_RE.sub(" ", src)

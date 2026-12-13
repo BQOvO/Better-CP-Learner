@@ -110,13 +110,17 @@ def _make_doc(html: str, width: int) -> QTextDocument:
 
 
 def _draw_footer(painter: QPainter, page_w: int, page_h: int,
-                 index: int, total: int) -> None:
-    """在纸底画一行居中的「3 / 12」。index / total 都是从 1 数。"""
+                 index: int) -> None:
+    """在纸底画一个居中的页号。index 从 1 数。
+
+    只画数字，不画「3 / 12」。纸是拿去打印的，读者手上那叠纸自己
+    有厚度，不需要你在每张底下报总数——总数是屏幕上那条栏的事。
+    """
     f = QFont("Microsoft YaHei UI")
     f.setPointSizeF(FOOTER_PT)
     painter.setFont(f)
     painter.setPen(QColor(FOOTER_GRAY))
-    text = f"{index} / {total}"
+    text = f"{index}"
     metrics = painter.fontMetrics()
     w = metrics.horizontalAdvance(text)
     y = page_h - _mm_to_px(FOOTER_MM) + metrics.ascent()
@@ -130,7 +134,6 @@ def export_pdf(path: str, text: str, title: str = "") -> int:
     页脚页码也才对得上屏幕上看到的数字。
     """
     texts = _page_texts(text)
-    total = len(texts)
 
     writer = QPdfWriter(path)
     writer.setResolution(DPI)
@@ -185,7 +188,7 @@ def export_pdf(path: str, text: str, title: str = "") -> int:
 
                 # 页码用**内容页号**，不是纸号：一页切成两张纸的时候，
                 # 两张都算那一页。
-                _draw_footer(painter, page_w, page_h, idx + 1, total)
+                _draw_footer(painter, page_w, page_h, idx + 1)
                 offset += logic_body_h
     finally:
         painter.end()
