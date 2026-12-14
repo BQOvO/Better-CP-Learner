@@ -26,7 +26,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QMessageBox, QPushButton, QScrollArea, QSlider, QVBoxLayout, QWidget,
@@ -917,12 +917,13 @@ class SettingsPage(QWidget):
             self.update_notes.setVisible(False)
 
     def _install_update(self) -> None:
-        info = self._release_info
+        info = getattr(self, "_release_info", None)
         if not info:
             return
 
         from PySide6.QtWidgets import QApplication, QProgressDialog
 
+        from app.ui.pages.sync_worker import UpdateDownloadWorker
         from app.update.updater import Updater
 
         updater = Updater(cfg.VERSION)
@@ -931,41 +932,36 @@ class SettingsPage(QWidget):
         dlg.setWindowModality(Qt.WindowModal)
         dlg.setMinimumDuration(0)
         dlg.setValue(0)
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
+        # 下载结束要立刻 decide 下一步，不能让对话框自己 close()：
+        # QProgressDialog 取消时会发 canceled，我们在 close 之后
+        # 再判断「是不是用户点的取消」就分不清了。
 
-        state = {"cancelled": False}
+        worker = UpdateDownloadWorker(updater, info)
+        self._dl_worker = worker
 
-        def on_progress(done: int, total: int, _text: str) -> None:
-            # 这个回调在后台线程里被调。往控件上设值必须回 UI 线程，
-            # 否则 Qt 会警告甚至崩。用 QTimer.singleShot(0) 排过去。
-            def apply() -> None:
-                if state["cancelled"]:
-                    return
-                if total > 0:
-                    dlg.setValue(int(done / total * 100))
-                    dlg.setLabelText(
-                        f"正在下载更新… {done / 1048576:.1f} / {total / 1048576:.1f} MB"
-                    )
-                else:
-                    dlg.setValue(0)
-                    dlg.setLabelText(f"正在下载更新… {done / 1048576:.1f} MB")
-
-            QTimer.singleShot(0, apply)
+        def on_progress(done: int, total: int) -> None:
+            if total > 0:
+                dlg.setValue(int(done / total * 100))
+                dlg.setLabelText(
+                    f"正在下载更新… {done / 1048576:.1f} / {total / 1048576:.1f} MB"
+                )
+            else:
+                dlg.setLabelText(f"正在下载更新… {done / 1048576:.1f} MB")
 
         def on_cancel() -> None:
-            state["cancelled"] = True
             dlg.setLabelText("正在取消…")
+            dlg.setEnabled(False)
+            worker.stop()
 
-        dlg.canceled.connect(on_cancel)
-
-        # 下载必须后台：以前这里是同步 download()，进度条一动不动地
-        # 挂在那儿几十兆——界面其实是死的，看着就像卡住了。
-        def work():
-            return updater.download(info, progress=on_progress)
-
-        def done(path) -> None:
+        def close_dlg() -> None:
+            dlg.blockSignals(True)
             dlg.close()
-            if state["cancelled"]:
-                return
+            dlg.blockSignals(False)
+
+        def on_done(path) -> None:
+            close_dlg()
             try:
                 updater.install(path)
             except Exception as e:  # noqa: BLE001
@@ -979,12 +975,20 @@ class SettingsPage(QWidget):
             if r == QMessageBox.Yes:
                 QApplication.quit()
 
-        def fail(msg: str) -> None:
-            dlg.close()
-            if not state["cancelled"]:
-                QMessageBox.warning(self, "下载失败", msg)
+        def on_failed(msg: str) -> None:
+            close_dlg()
+            QMessageBox.warning(self, "下载失败", msg)
 
-        run_async(work, on_done=done, on_error=fail, parent=self)
+        def on_cancelled() -> None:
+            close_dlg()
+
+        dlg.canceled.connect(on_cancel)
+        worker.progress.connect(on_progress)
+        worker.done.connect(on_done)
+        worker.failed.connect(on_failed)
+        worker.cancelled.connect(on_cancelled)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
 
     # -- 杀软 ------------------------------------------------------------
 

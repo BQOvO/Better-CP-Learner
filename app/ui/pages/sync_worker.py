@@ -125,3 +125,50 @@ class UpdateCheckWorker(QThread):
             self.result.emit(self.updater.check())
         except Exception:  # noqa: BLE001
             self.result.emit(None)
+
+
+class UpdateDownloadWorker(QThread):
+    """后台下载更新包。
+
+    以前这个下载跑在 run_async 的通用任务里，进度靠 QTimer.singleShot
+    从工作线程往 UI 线程递——**那个递不过去**：工作线程没有事件循环，
+    singleShot 定的时器在它自己身上，线程一结束就没了，回调一次都
+    不会执行。表现出来的就是进度条一直停在 0，看着像卡死。这里改成
+    老老实实用信号，信号跨线程投递是 Qt 自己保证的。
+    """
+
+    progress = Signal(int, int)        # (已下载字节, 总字节)
+    done = Signal(object)              # Path
+    failed = Signal(str)
+    cancelled = Signal()
+
+    def __init__(self, updater, info) -> None:
+        super().__init__()
+        self.updater = updater
+        self.info = info
+        self._stop = False
+
+    def stop(self) -> None:
+        self._stop = True
+
+    def run(self) -> None:
+        from app.update.updater import DownloadCancelled
+
+        try:
+            path = self.updater.download(
+                self.info,
+                progress=lambda d, t, _s: self.progress.emit(d, t),
+                should_stop=lambda: self._stop,
+            )
+        except DownloadCancelled:
+            self.cancelled.emit()
+            return
+        except Exception as e:  # noqa: BLE001
+            self.failed.emit(str(e) or e.__class__.__name__)
+            return
+        if self._stop:
+            # 取消得晚了一步，文件已经下完了。别把它当成功，
+            # 否则取消了照样会弹「准备重启」。
+            self.cancelled.emit()
+            return
+        self.done.emit(path)

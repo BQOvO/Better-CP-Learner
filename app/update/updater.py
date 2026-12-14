@@ -49,6 +49,46 @@ ASSET_PREFIX = "CPPLearner"
 
 Progress = Callable[[int, int, str], None]  # (已下载字节, 总字节, 说明)
 
+# 下载镜像。GitHub 的 release 直链在国内时不时卡到读超时，多备几站
+# 接着续传，比让用户对着「下载失败」重来一百兆强。
+MIRROR_PREFIXES = (
+    "https://ghproxy.net/",
+    "https://gh-proxy.com/",
+    "https://ghfast.top/",
+)
+
+
+def _candidates(url: str):
+    """同一个附件的几个下载地址：先官方，再中转。"""
+    url = (url or "").strip()
+    if not url:
+        return
+    if url.startswith("https://api.github.com/"):
+        # 走 API 的附件地址要加 Accept 头才给二进制，不如换成直链
+        yield url
+        return
+    yield url
+    if "github.com/" in url or "githubusercontent.com/" in url:
+        for m in MIRROR_PREFIXES:
+            yield m + url
+
+
+def _short_net_error(msg: str) -> str:
+    """把 requests 那串又长又英文的异常收成一句人话。"""
+    low = msg.lower()
+    if "timed out" in low or "timeout" in low:
+        return "下载超时，网络不太行。等下再试一次。"
+    if "ssl" in low or "certificate" in low:
+        return "证书校验没通过，可能是网络被劫持了。"
+    if "connection" in low or "proxy" in low:
+        return "连不上下载服务器。等下再试一次。"
+    return msg if len(msg) < 120 else msg[:120] + "…"
+
+
+
+class DownloadCancelled(Exception):
+    """用户自己点了取消。跟「下载失败」不是一回事，界面要分开说。"""
+
 
 @dataclass
 class ReleaseInfo:
@@ -186,8 +226,18 @@ class Updater:
 
     def download(self, info: ReleaseInfo,
                  progress: Optional[Progress] = None,
-                 dest_dir: Optional[Path] = None) -> Path:
-        """下载更新包，返回本地路径。"""
+                 dest_dir: Optional[Path] = None,
+                 should_stop: Optional[Callable[[], bool]] = None,
+                 retries: int = 2) -> Path:
+        """下载更新包，返回本地路径。
+
+        should_stop 每读完一块调一次，返回 True 就中止并抛 DownloadCancelled。
+        一百多兆的包如果不给退出的路，点了取消也只能干等它下完。
+
+        下载本身是**带断点续传**的：先写 `<名字>.part`，断了下次从断的
+        地方接着来，走镜像也是接着原来那份。GitHub 的 release 直链在
+        国内经常卡到读超时——一次断就从头再来，一百兆能重下到人疯。
+        """
         if not info.asset_url:
             raise RuntimeError("这个版本没有可下载的安装包")
         self._ensure_verify()
@@ -195,20 +245,49 @@ class Updater:
         dest_dir = dest_dir or Path(tempfile.gettempdir()) / f"{cfg.APP_NAME_EN}-update"
         dest_dir.mkdir(parents=True, exist_ok=True)
         target = dest_dir / (info.asset_name or "update.zip")
+        part = target.with_name(target.name + ".part")
+        total = int(info.asset_size or 0)
 
-        with self.session.get(info.asset_url, stream=True,
-                              timeout=(8, 30)) as r:
-            r.raise_for_status()
-            total = int(r.headers.get("Content-Length", info.asset_size or 0))
-            done = 0
-            with open(target, "wb") as f:
-                for chunk in r.iter_content(chunk_size=65536):
-                    if not chunk:
-                        continue
-                    f.write(chunk)
-                    done += len(chunk)
-                    if progress:
-                        progress(done, total, "正在下载更新")
+        urls = list(_candidates(info.asset_url))
+        # 中转站是别人家的机器。只有拿得到 GitHub 给的 sha256 摘要时才敢
+        # 从它们那儿拿货——摘要对不上就作废，这样最多是白下一场，不会
+        # 装进一个被人换过的包。
+        if not info.asset_digest.startswith("sha256:"):
+            urls = [info.asset_url]
+        last_err: Optional[Exception] = None
+        finished = False
+
+        for _attempt in range(retries + 1):
+            for url in urls:
+                try:
+                    self._fetch(url, part, total, progress, should_stop)
+                except DownloadCancelled:
+                    part.unlink(missing_ok=True)
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    last_err = e
+                    # 换下一个地址接着下；.part 留着，下一站从断点继续
+                    continue
+                size = part.stat().st_size if part.exists() else 0
+                if total and size >= total:
+                    finished = True
+                    break
+            if finished:
+                break
+
+        size = part.stat().st_size if part.exists() else 0
+        if not finished or (total and size != total):
+            part.unlink(missing_ok=True)
+            msg = f"下载中断：{last_err}" if last_err else "更新包没下全，请重试"
+            raise RuntimeError(_short_net_error(msg))
+
+        os.replace(part, target)
+
+        # 字节数对不上就是没下全。以前不查这个，网络半路断掉
+        # 会静悄悄装一个残包。
+        if total and target.stat().st_size != total:
+            target.unlink(missing_ok=True)
+            raise RuntimeError("更新包没下全，请重试")
 
         if info.asset_digest.startswith("sha256:"):
             want = info.asset_digest.split(":", 1)[1]
@@ -217,6 +296,37 @@ class Updater:
                 raise RuntimeError("更新包校验失败，可能下载损坏了，请重试")
 
         return target
+
+    def _fetch(self, url: str, part: Path, total: int,
+               progress: Optional[Progress],
+               should_stop: Optional[Callable[[], bool]]) -> None:
+        """从 url 往 part 里续着写。写完不一定满，满不满由调用方数。"""
+        have = part.stat().st_size if part.exists() else 0
+        headers = {"Range": f"bytes={have}-"} if have else None
+        with self.session.get(url, stream=True, headers=headers,
+                              timeout=(10, 45)) as r:
+            if have and r.status_code == 200:
+                # 这家中转不支持 Range，或者 Range 被吃掉：只能从头来
+                part.unlink(missing_ok=True)
+                have = 0
+            r.raise_for_status()
+            if not total:
+                clen = int(r.headers.get("Content-Length") or 0)
+                total = have + clen
+            done = have
+            with open(part, "ab" if have else "wb") as f:
+                for chunk in r.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    done += len(chunk)
+                    if should_stop is not None and should_stop():
+                        raise DownloadCancelled("已取消")
+                    if progress:
+                        progress(done, total, "正在下载更新")
+        if total and done < total:
+            # 连接被对端干净地关掉了，也不算下完。交给下一站续
+            raise RuntimeError("连接提前结束")
 
     @staticmethod
     def _verify_sha256(path: Path, want: str) -> bool:
@@ -340,11 +450,10 @@ def run_installer():
     /SUPPRESSMSGBOXES    出错不弹框
     /NORESTART           别自作主张重启
     /CLOSEAPPLICATIONS   有占用就关掉
-    /RESTARTAPPLICATIONS 装完自动把程序拉起来
     """
     flags = [
         "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
-        "/NOCANCEL", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS",
+        "/NOCANCEL", "/CLOSEAPPLICATIONS",
     ]
     try:
         p = subprocess.run(
@@ -357,6 +466,39 @@ def run_installer():
         return -1
 
 
+def app_already_running():
+    """程序是不是已经起来了（靠单例互斥体判断）。"""
+    import ctypes
+    try:
+        h = ctypes.windll.kernel32.CreateMutexW(None, False,
+                                                "BetterCPLearner-SingleInstance")
+        already = ctypes.windll.kernel32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
+        if h:
+            ctypes.windll.kernel32.CloseHandle(h)
+        return already
+    except Exception:
+        return False
+
+
+def relaunch(delay=2.0):
+    """把程序重新拉起来。
+
+    这一步以前是缺的。安装包带 /RESTARTAPPLICATIONS 只重启「被安装器
+    关掉的」进程——而我们是在安装前自己退出的，安装器没关过它，
+    所以它一次都不会执行。静默安装又跳过 [Run] 那条
+    skipifsilent 的启动项。两边都不管，用户看到的就是：点「是」，
+    程序没了，再也不回来。
+    """
+    time.sleep(delay)
+    if app_already_running():
+        return True
+    try:
+        subprocess.Popen([str(EXE)], cwd=str(EXE.parent), close_fds=True)
+        return True
+    except Exception:
+        return False
+
+
 def unpack_zip():
     try:
         with zipfile.ZipFile(PACKAGE) as z:
@@ -366,26 +508,37 @@ def unpack_zip():
         return -1
 
 
+def _log(text):
+    try:
+        p = Path(os.environ.get("TEMP", ".")) / "cpplearner-update.log"
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(text + "\\n")
+    except Exception:
+        pass
+
+
 def main():
+    _log("== apply start package=%s is_exe=%s pid=%s" % (PACKAGE, IS_EXE, PID))
     wait_exit(PID)
     # 给系统一点时间真正释放 exe 的文件句柄
     time.sleep(1.2)
 
     if not PACKAGE.exists():
+        _log("package missing")
         return 1
 
     if IS_EXE:
         code = run_installer()
-        # 安装包自己会把程序拉起来（/RESTARTAPPLICATIONS），这里不再启动
         success = code in (0, 1641)   # 1641 = 装完要求重启
+        _log("installer code=%s success=%s" % (code, success))
     else:
         code = unpack_zip()
         success = code == 0
-        if success:
-            try:
-                subprocess.Popen([str(EXE)], close_fds=True)
-            except Exception:
-                pass
+        _log("unpack code=%s" % (code,))
+
+    if success:
+        back = relaunch()
+        _log("relaunch=%s" % back)
 
     try:
         PACKAGE.unlink(missing_ok=True)
