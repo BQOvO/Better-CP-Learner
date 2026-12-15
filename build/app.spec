@@ -84,6 +84,7 @@ hiddenimports = [
     "app.core.cpphl",
     "app.core.mdexport",
     "app.ui.mdrender",
+    "app.ui.paginate",
     "app.ui.icons",
     "app.ui.preview_theme",
 ]

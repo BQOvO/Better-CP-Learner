@@ -13,8 +13,9 @@
 # 如果没有，见 <https://www.gnu.org/licenses/>。
 """把模板导出成真·分页的 PDF。
 
-和预览是同一套页：`mdparser.split_pages` 切出来的那几段，一段一张
-A4，页脚居中一个页码。屏幕上数到第 5 页，打出来就是第 5 页。
+和预览是同一套页：`app.ui.paginate.measured_pages` 按真实排版高度切
+出来的那几段，一段一张 A4，页脚居中一个页码。屏幕上数到第 5 页，
+打出来就是第 5 页——预览和 PDF 走的是同一组 `Page`。
 
 为什么不直接用 `QTextDocument.print_()` 让它自己分页：它会分，但分的
 是「排到哪儿断哪儿」——一张代码表能被劈成上下两页各半截，页码也和
@@ -23,8 +24,8 @@ A4，页脚居中一个页码。屏幕上数到第 5 页，打出来就是第 5 
 三件必须记住的事：
 
 1. **PDF 永远走浅色配色**（`forced_light`）。深色稿打印出来是黑纸。
-2. **内容比纸高的时候按切片画，不缩字号**。缩过一次你就得到一份
-   字号忽大忽小的文件；切片最多让那一页多出一张纸，字还是原样。
+2. **分页已经切好了，一页就是一张纸**。以前这里按高度切片，超页的
+   内容再开一张纸，于是预览 96 页、PDF 126 张，页脚数字还错位。
 3. **分辨率给 300**。96 的时候细笔画的汉字打出来发虚，尤其代码块。
 """
 
@@ -35,8 +36,8 @@ from PySide6.QtGui import (
     QColor, QFont, QPageLayout, QPageSize, QPainter, QPdfWriter, QTextDocument,
 )
 
-from app.core.mdparser import parse, split_pages
-from app.ui.mdrender import forced_light, render_html
+from app.ui import paginate
+from app.ui.mdrender import absolute_paper, forced_light, paper_zoom, render_html
 
 # 打印分辨率。300 是文字清晰和文件大小之间正常的位置。
 DPI = 300
@@ -49,8 +50,9 @@ MARGIN_X_MM = 18.0
 # 页脚离可绘区底边多远（毫米）
 FOOTER_MM = 10.0
 
-# 页脚字号（点）
-FOOTER_PT = 8.5
+# 页脚字号（点）：8.25pt 在 96dpi 下正好 11px，跟屏幕上纸里那个
+# 页码（paperview 用 SIZE.MICRO=11px）一样大。
+FOOTER_PT = 8.25
 
 # 页脚颜色：不用纯黑。打印出来比正文轻一档，才像页码不像正文。
 FOOTER_GRAY = "#9a9a9a"
@@ -69,38 +71,21 @@ def _mm_to_logic(mm: float) -> float:
     return mm / 25.4 * 96.0
 
 
-def _page_texts(text: str) -> list[str]:
-    """按预览的规则切页，返回每页的原文。"""
-    pages = split_pages(text or "")
-    return [p.text for p in pages] or [""]
-
-
 def _page_blocks(text: str):
     """切页后的 `Page` 列表——PDF 走跟屏幕同一份 blocks。
 
-    不能用 `p.text` 再 `parse()` 一遍：`[TOC]` 页在 `split_pages` 里
-    才被填进全篇的标题和页码，再解析一次就只剩它自己，纸上的目录
-    会变回「还没有标题」。
+    不能用 `p.text` 再 `parse()` 一遍：`[TOC]` 页在切页里才被填进
+    全篇的标题和页码，再解析一次就只剩它自己，纸上的目录会变回
+    「还没有标题」。
     """
-    pages = split_pages(text or "")
+    pages = paginate.measured_pages(text or "")
     return pages or []
 
 
 def _blocks_html(blocks) -> str:
-    """一组已经解析好的块 → 浅色 HTML。"""
-    with forced_light():
+    """一组已经解析好的块 → 浅色 HTML（96dpi 实物尺寸，跟预览/分页同一套）。"""
+    with forced_light(), absolute_paper(), paper_zoom(1.0):
         html = render_html(blocks)
-    return html.replace('background:transparent;', 'background:#ffffff;', 1)
-
-
-def _paper_html(md: str) -> str:
-    """一段 Markdown → 浅色 HTML。
-
-    「必须浅色」锁在这个模块里：导 PDF 的地方只要调它，就不会漏掉
-    forced_light。纸也不能是透明底——QTextDocument 里透明会画成黑。
-    """
-    with forced_light():
-        html = render_html(parse(md))
     return html.replace('background:transparent;', 'background:#ffffff;', 1)
 
 
@@ -141,7 +126,14 @@ def _draw_footer(painter: QPainter, page_w: int, page_h: int,
     text = f"{index}"
     metrics = painter.fontMetrics()
     w = metrics.horizontalAdvance(text)
-    y = page_h - _mm_to_px(FOOTER_MM) + metrics.ascent()
+    # 画布这里已经排除了上下页边距，所以 `page_h` 是可绘区高。页脚带从
+    # 可绘区底边往上让出 FOOTER_MM（10mm），屏幕上那个 QLabel 也是在这
+    # 条带里**垂直居中**——这里不能按基线贴顶画，不然 PDF 的页码会比
+    # 预览高半条带（10px 左右）。
+    band_top = page_h - _mm_to_px(FOOTER_MM)
+    band_h = _mm_to_px(FOOTER_MM)
+    top = band_top + max(0, (band_h - metrics.height()) // 2)
+    y = top + metrics.ascent()
     painter.drawText((page_w - w) // 2, int(y), text)
 
 
@@ -151,7 +143,6 @@ def export_pdf(path: str, text: str, title: str = "") -> int:
     每页单独一个文档：这样才能保证「这一页的内容就在这一页上」，
     页脚页码也才对得上屏幕上看到的数字。
     """
-    texts = _page_texts(text)
     page_blocks = _page_blocks(text)
 
     writer = QPdfWriter(path)
@@ -176,40 +167,28 @@ def export_pdf(path: str, text: str, title: str = "") -> int:
         # 排版在 96dpi 的逻辑坐标里做，画的时候整体放大到打印分辨率。
         scale = DPI / 96.0
         logic_w = max(1, int(round(page_w / scale)))
-        logic_h = max(1, int(round(page_h / scale)))
 
         # 页脚要从正文里**让出**一条带子来。不扣这一条，正文一直画到
         # 可绘区底边，最后一个「3 / 12」就压在某行代码上面。
         footer_band = _mm_to_px(FOOTER_MM)
         body_h = max(1, page_h - footer_band)
-        logic_body_h = max(1, int(round(body_h / scale)))
 
-        for idx, body in enumerate(texts):
-            blocks = page_blocks[idx].blocks if idx < len(page_blocks) else parse(body)
-            doc = _make_doc(_blocks_html(blocks), logic_w)
-            content_h = max(1, int(doc.size().height()))
+        pages = page_blocks
+        for idx, pg in enumerate(pages):
+            doc = _make_doc(_blocks_html(pg.blocks), logic_w)
 
-            # 内容可能比纸高（比如一个大代码块整块留在了这一页）。
-            # 这时候不缩字号，往下切片继续画——宁可多一张纸，不能丢字。
-            offset = 0
-            first_slice = True
-            while first_slice or offset < content_h:
-                if sheets:
-                    writer.newPage()
-                first_slice = False
-                sheets += 1
+            # 分页已经按真实渲染高度切好了，一页一张纸，不再切片。
+            if sheets:
+                writer.newPage()
+            sheets += 1
 
-                painter.save()
-                painter.setClipRect(0, 0, page_w, body_h)
-                painter.scale(scale, scale)
-                painter.translate(0, -offset)
-                doc.drawContents(painter)
-                painter.restore()
+            painter.save()
+            painter.setClipRect(0, 0, page_w, body_h)
+            painter.scale(scale, scale)
+            doc.drawContents(painter)
+            painter.restore()
 
-                # 页码用**内容页号**，不是纸号：一页切成两张纸的时候，
-                # 两张都算那一页。
-                _draw_footer(painter, page_w, page_h, idx + 1)
-                offset += logic_body_h
+            _draw_footer(painter, page_w, page_h, idx + 1)
     finally:
         painter.end()
 

@@ -74,6 +74,12 @@ _FORCE_LIGHT = 0
 # 所以看起来就是「整张纸缩小了」，还是能选、能滚。
 _ZOOM = 1.0
 
+# 「纸面绝对缩放」：纸张预览和 PDF 都按 96dpi 的 A4 实物尺寸排版，
+# 不能被界面缩放（scaling.current）改字号——不然同一个文件在缩小过的
+# 界面里排出来跟打印出来的不是同一套行。这个开关打开时 `_q()` 只认
+# paper_zoom，不乘界面缩放。
+_ABSOLUTE = 0
+
 
 @contextlib.contextmanager
 def paper_zoom(zoom: float):
@@ -87,8 +93,21 @@ def paper_zoom(zoom: float):
         _ZOOM = prev
 
 
+@contextlib.contextmanager
+def absolute_paper():
+    """纸面按 96dpi 实物尺寸排版，忽略界面缩放（预览/PDF 共用）。"""
+    global _ABSOLUTE
+    _ABSOLUTE += 1
+    try:
+        yield
+    finally:
+        _ABSOLUTE -= 1
+
+
 def _q() -> float:
-    """当前该用的尺寸系数：程序缩放 × 纸的缩放。"""
+    """当前该用的尺寸系数：程序缩放 × 纸的缩放（纸面绝对模式只认纸缩放）。"""
+    if _ABSOLUTE:
+        return _ZOOM
     return scaling.current() * _ZOOM
 
 
@@ -202,6 +221,11 @@ class MdView(QTextBrowser):
             Qt.ScrollBarAlwaysOff if self._paper else Qt.ScrollBarAsNeeded)
         self.setStyleSheet(
             "QTextBrowser { background: transparent; border: none; }")
+        if self._paper:
+            # QTextEdit 的文档默认带 4px 边距，PDF 那边 `_make_doc` 是
+            # 0：不抹掉的话纸上每一行都比 PDF 偏右下 4px，「完全一样」
+            # 就成了差几像素的像。
+            self.document().setDocumentMargin(0)
         self._repaint()
 
     def content_height(self) -> int:
@@ -391,17 +415,25 @@ class MdView(QTextBrowser):
         keep = bar.value()
         # 内容重排后锚点位置全变了，源行→块的索引必须作废
         self._line_blocks = None
-        with paper_zoom(self._zoom):
-            self.document().setDefaultFont(self._base_font())
-            if self._paper:
-                with forced_light():
+        if self._paper:
+            # 纸上的字永远按 96dpi 实物尺寸（1:1）排，跟 PDF 的
+            # `_make_doc` 同一套：字号取整到 13、正文 13.4px、宽 658。
+            # 以前这里跟着显示缩放走 paper_zoom(zoom)，字号 13.4→11 取整后
+            # 代码行重新折行，一页 934px 能长到 1088px——预览就跟 PDF
+            # 对不上了。缩放现在在 paperview 的 QGraphicsView 显示层做，
+            # 文档这里一个 px 都不改。
+            with paper_zoom(1.0):
+                self.document().setDefaultFont(self._base_font())
+                with forced_light(), absolute_paper():
                     html = render_html(self._blocks)
                 # 纸是白的。里面的文字按浅色配色，所以底色也得是白的，
                 # 否则深色主题下就是白字白纸。
                 html = html.replace(
                     'background:transparent;', 'background:#ffffff;', 1)
                 self.setHtml(html)
-            else:
+        else:
+            with paper_zoom(self._zoom):
+                self.document().setDefaultFont(self._base_font())
                 self.setHtml(render_html(self._blocks))
         # setHtml 会把滚动位置弹回顶上。写东西的时候预览自己往上跳，
         # 体验非常糟——尤其是边写边看、光标在文档中段的时候。
@@ -424,7 +456,10 @@ class MdView(QTextBrowser):
 
     def _base_font(self) -> QFont:
         f = QFont("Microsoft YaHei UI")
-        f.setPixelSize(max(1, int(round(BODY_PX * scaling.current() * self._zoom))))
+        # 纸面按实物尺寸排版（跟 PDF 同一套、永远是 1:1），不乘界面缩放，
+        # 也不乘显示缩放（纸的缩放由 paperview 在 QGraphicsView 显示层做）。
+        k = 1.0 if self._paper else scaling.current() * self._zoom
+        f.setPixelSize(max(1, int(round(BODY_PX * k))))
         return f
 
 
@@ -456,9 +491,10 @@ def render_html(blocks: list[Block]) -> str:
         f'line-height:1.72;">'
     ]
 
-    # 引用块要画左边竖线。这里不能用 border-left：Qt 的富文本
-    # **完全忽略 div 上的 border-left**（连 padding-left 一起吞掉），
-    # 试过 div 和段落都不出线。表格的两列可以：一格纯色条、一格放内容。
+    # 锚点必须放进块**里面**：Qt 的富文本会把紧挨在块外面的
+    # `<a name="Lx"></a>` 并进前一个块或直接吞掉（整篇里 264 个源块
+    # 锚点就是这么丢的，光标联动落到前一块顶上）。所以每个块渲染时
+    # 把它的锚点当参数传进去，由 `_render_block` 插到块内容最前面。
     i = 0
     n = len(blocks)
     h_index = 0
@@ -467,13 +503,16 @@ def render_html(blocks: list[Block]) -> str:
 
         # 把连续的同层引用块聚成一段，一次画完——每行一张表会出缝
         if b.quote_level and b.kind != "hr":
-            run: list[Block] = []
+            run: list[tuple[Block, str]] = []
             level = b.quote_level
             while (i < n and blocks[i].quote_level == level
                    and blocks[i].kind != "hr"):
-                run.append(blocks[i])
+                lead = block_lead(blocks[i], h_index if blocks[i].kind == "heading" else None)
+                if blocks[i].kind == "heading":
+                    h_index += 1
+                run.append((blocks[i], lead))
                 i += 1
-            inner = "".join(_render_block(x) for x in run)
+            inner = "".join(_render_block(x, lead) for x, lead in run)
             pad = 13 * q
             parts.append(
                 f'<table width="100%" cellspacing="0" cellpadding="0" '
@@ -486,24 +525,30 @@ def render_html(blocks: list[Block]) -> str:
             )
             continue
 
-        # 这个是「一级页内锚点」，链接点了跳到标题；预览和目录用它。
+        lead = block_lead(b, h_index if b.kind == "heading" else None)
         if b.kind == "heading":
-            parts.append(f'<a name="{heading_anchor(h_index)}"></a>')
             h_index += 1
 
-        # 源行锚点：编辑器光标按源行号走，预览里得知道这一行在版面的哪儿。
-        # 空行、`<a id>`、围栏行都不占文档块，源行号跟文档块号根本不是一回事，
-        # 以前拿行号当块号查，查不到就返回 0，预览只能滚到页顶。
-        if b.line >= 0:
-            parts.append(f'<a name="{source_anchor(b.line)}"></a>')
-
-        parts.append(_render_block(b))
+        parts.append(_render_block(b, lead))
         i += 1
     parts.append("</body>")
     return "".join(parts)
 
 
-def _render_block(b: Block) -> str:
+def block_lead(b: Block, heading_index: Optional[int] = None) -> str:
+    """一个块开头的锚点 HTML（页内标题锚点 + 源行锚点）。"""
+    out: list[str] = []
+    if b.kind == "heading" and heading_index is not None:
+        out.append(f'<a name="{heading_anchor(heading_index)}"></a>')
+    # 源行锚点：编辑器光标按源行号走，预览里得知道这一行在版面的哪儿。
+    # 空行、`<a id>`、围栏行都不占文档块，源行号跟文档块号根本不是一回事，
+    # 以前拿行号当块号查，查不到就返回 0，预览只能滚到页顶。
+    if b.line >= 0:
+        out.append(f'<a name="{source_anchor(b.line)}"></a>')
+    return "".join(out)
+
+
+def _render_block(b: Block, lead: str = "") -> str:
     q = _q()
     tn = _tone()
     body_px = BODY_PX * q
@@ -534,7 +579,7 @@ def _render_block(b: Block) -> str:
             return (
                 f'<table width="100%" cellspacing="0" cellpadding="0" '
                 f'style="margin:{top:.0f}px 0 {bottom:.0f}px 0;">'
-                f'<tr><td style="padding-bottom:{8 * q:.0f}px;">{title}</td></tr>'
+                f'<tr><td style="padding-bottom:{8 * q:.0f}px;">{lead}{title}</td></tr>'
                 f'<tr><td style="background:{tn.rule}; '
                 f'font-size:1px; line-height:1px;">&nbsp;</td></tr>'
                 f'</table>'
@@ -542,14 +587,14 @@ def _render_block(b: Block) -> str:
 
         return (
             f'<div style="margin:{top:.0f}px 0 {bottom:.0f}px 0; '
-            f'line-height:1.35;">{title}</div>'
+            f'line-height:1.35;">{lead}{title}</div>'
         )
 
     # -- 正文 --
     if b.kind == "para":
         return (
             f'<div style="margin:0 0 {11 * q:.0f}px 0; '
-            f'line-height:1.78; color:{tn.text};">{_inline(b.spans)}</div>'
+            f'line-height:1.78; color:{tn.text};">{lead}{_inline(b.spans)}</div>'
         )
 
     # -- 列表 --
@@ -564,14 +609,14 @@ def _render_block(b: Block) -> str:
             mark_color = tn.muted
         else:
             mark_color = tn.muted
-        lead = (
+        lead_html = (
             f'<span style="color:{mark_color}; font-weight:600;">'
             f'{_esc(b.marker)}</span>&nbsp;&nbsp;'
         )
         return (
             f'<div style="margin:0 0 {4 * q:.0f}px {indent:.0f}px; '
             f'line-height:1.7; color:{tn.text};">'
-            f'{lead}{_inline(b.spans)}</div>'
+            f'{lead}{lead_html}{_inline(b.spans)}</div>'
         )
 
     # -- 代码块 --
@@ -593,6 +638,7 @@ def _render_block(b: Block) -> str:
         head = (
             f'<tr><td style="background:{tn.block_head_bg}; '
             f'padding:{7 * q:.0f}px {15 * q:.0f}px;">'
+            f'{lead}'
             f'<span style="color:{tn.block_head_fg}; '
             f'font-family:Consolas; font-size:{mono_px * 0.82:.1f}px; '
             f'letter-spacing:1px;">{_esc(label)}</span>'
@@ -612,18 +658,21 @@ def _render_block(b: Block) -> str:
 
     # -- 自动目录（`[TOC]`）--
     if b.kind == "toc":
-        return _render_toc(b)
+        return _render_toc(b, lead)
 
     # -- 分隔线 --
     if b.kind == "hr":
+        # 空 div 里的 `<a name>` 会被 Qt 吞掉（实测），得给它一个 &nbsp;
+        # 才留得住这个块。高度不变（空 div 本来就占一行）。
         return (
             f'<div style="border-top:1px solid {tn.rule}; '
-            f'margin:{14 * q:.0f}px 0 {14 * q:.0f}px 0;"></div>'
+            f'margin:{14 * q:.0f}px 0 {14 * q:.0f}px 0;">'
+            f'{lead}&nbsp;</div>'
         )
 
     # -- 表格 --
     if b.kind == "table":
-        return _render_table(b, body_px)
+        return _render_table(b, body_px, lead)
 
     # -- 原样 HTML 块 --
     #
@@ -633,7 +682,7 @@ def _render_block(b: Block) -> str:
     if b.kind == "html":
         return (
             f'<div style="margin:{6 * q:.0f}px 0 {10 * q:.0f}px 0; '
-            f'color:{tn.text};">{b.raw}</div>'
+            f'color:{tn.text};">{lead}{b.raw}</div>'
         )
 
     return ""
@@ -694,7 +743,7 @@ def _code_html_anchored(b: Block) -> str:
     return "".join(out)
 
 
-def _render_toc(b: Block) -> str:
+def _render_toc(b: Block, lead: str = "") -> str:
     """`[TOC]` 展开成的目录。
 
     每条：缩进（按标题级别）+ 标题文字 + 点线 + 页码。
@@ -709,9 +758,10 @@ def _render_toc(b: Block) -> str:
         return (
             f'<div style="margin:{4 * q:.0f}px 0 {8 * q:.0f}px 0; '
             f'color:{tn.faint}; font-size:{BODY_PX * q * 0.92:.1f}px;">'
-            f'（目录：还没有标题）</div>'
+            f'{lead}（目录：还没有标题）</div>'
         )
     rows: list[str] = []
+    first = True
     for level, text, line_no, page_no in entries:
         indent = max(0, min(level - 1, 4)) * 15 * q
         # 高亮标题的字重，跟正文里一眼能分开；H1 再大一号。
@@ -721,6 +771,7 @@ def _render_toc(b: Block) -> str:
         rows.append(
             f'<div style="margin:0 0 {4 * q:.0f}px {indent:.0f}px; '
             f'font-size:{size:.1f}px; line-height:1.5;">'
+            f'{(lead if first else "")}'
             f'<a href="#ln{line_no}" style="color:{color}; '
             f'text-decoration:none; font-weight:{weight};">'
             f'{_esc(text)}</a>'
@@ -729,13 +780,14 @@ def _render_toc(b: Block) -> str:
             f'text-decoration:none;">{page_no}</a>'
             f'</div>'
         )
+        first = False
     return (
         f'<div style="margin:{6 * q:.0f}px 0 {12 * q:.0f}px 0;">'
         + "".join(rows) + "</div>"
     )
 
 
-def _render_table(b: Block, body_px: float) -> str:
+def _render_table(b: Block, body_px: float, lead: str = "") -> str:
     q = _q()
     tn = _tone()
     ncol = max((len(r) for r in b.rows), default=1) or 1
@@ -752,11 +804,13 @@ def _render_table(b: Block, body_px: float) -> str:
             bg = tn.table_head_bg if is_head else "transparent"
             color = tn.text_strong if is_head else tn.text
             weight = "600" if is_head else "400"
+            lead_html = lead if (ri == 0 and ci == 0) else ""
             cells.append(
                 f'<td style="background:{bg}; color:{color}; '
                 f'font-weight:{weight}; text-align:{align}; '
                 f'padding:{cell_pad:.0f}px {cell_pad * 1.5:.0f}px; '
-                f'border-bottom:1px solid {tn.table_line};">{_inline(spans)}</td>'
+                f'border-bottom:1px solid {tn.table_line};">'
+                f'{lead_html}{_inline(spans)}</td>'
             )
         rows_html.append("<tr>" + "".join(cells) + "</tr>")
 
