@@ -1060,6 +1060,21 @@ class TemplatesPage(QWidget):
 
     def _on_preview_zoom(self, _zoom: float) -> None:
         self._refresh_zoom_label()
+        # 缩放一变，整摞纸的高度和每行的位置全跟着变：刚才看到的还是
+        # 「上一版」的位置，同一个滚动像素已经不是同一行了。把预览
+        # 重新对齐到光标那一行，否则缩放后光标行就被甩出视野了。
+        # 此刻 _relayout 里的 fit 还没跑完（几何还是旧的），推到事件
+        # 循环末尾再对一次。
+        if self._loading:
+            return
+        self._align_timer.start(0)
+        # 缩放是用户主动点的：不管编辑区有没有焦点，都要把光标那页
+        # 拉回来。但滚动条 range 要等事件循环才更新，再推一帧兜底。
+        QTimer.singleShot(0, self._align_preview_to_cursor)
+        # 事件循环第一帧里纸张的 y 还在变（缩放后各页要重新 fit 一遍，
+        # 上面页的高度一变，下面所有页的 y 都跟着挪）。等它站稳再补一次，
+        # 不然对齐用的是旧坐标，看着还是没跟上。
+        QTimer.singleShot(50, self._align_preview_to_cursor)
 
     def _spin_qss(self) -> str:
         return f"""
@@ -1344,7 +1359,9 @@ class TemplatesPage(QWidget):
         self._syncing = True
         try:
             if in_view:
-                self.preview.ensure_line_visible(blk.blockNumber())
+                # 光标还在编辑区视野里：预览只负责把这一行「留在视野」，
+                # 别按相对高度硬钉——那样光标贴底时会把那一页裁掉。
+                self.preview.follow_line(blk.blockNumber())
             else:
                 self.preview.scroll_to_line(blk.blockNumber())
         finally:
@@ -1393,10 +1410,9 @@ class TemplatesPage(QWidget):
         blk = self.editor.textCursor().block()
         if not blk.isValid():
             return
-        ratio = self._cursor_ratio()
         self._syncing = True
         try:
-            moved = self.preview.sync_line(blk.blockNumber(), ratio)
+            moved = self.preview.follow_line(blk.blockNumber())
         finally:
             self._syncing = False
         if not moved:
@@ -1408,21 +1424,18 @@ class TemplatesPage(QWidget):
         """重排/重切页之后，把预览重新对齐到光标那一行。
 
         `_refresh_preview` 里 set_markdown 会保住滚动条像素位置，但切页
-        一变整摞纸的高度就变了，同一个像素已经不在同一行上；而且
-        `ensure_line_visible` 只在光标行出了视野才滚——重排后它可能
-        刚好「还在视野里但已经不是那一行」。所以这里无条件对齐一次，
-        按编辑区里光标的相对高度放（不能写死 0.78：光标贴着编辑区
-        底边时它在 0.95，右边却把那一行放在 0.78，看着就是没对上）。
+        一变整摞纸的高度就变了，同一个像素已经不在同一行上；所以这里
+        无条件对齐一次（follow_line：整页放得下就摆整页，放不下放中段），
+        不能写死相对高度——光标贴底时右边那一行被屏幕裁掉，等于没看到。
         """
         if self._loading:
             return
         blk = self.editor.textCursor().block()
         if not blk.isValid():
             return
-        ratio = self._cursor_ratio()
         self._syncing = True
         try:
-            self.preview.sync_line(blk.blockNumber(), ratio, tol=0)
+            self.preview.follow_line(blk.blockNumber(), tol=0)
         finally:
             self._syncing = False
         self._page = self.preview.current_page() + 1
@@ -1431,8 +1444,6 @@ class TemplatesPage(QWidget):
     def _align_preview_to_cursor(self) -> None:
         """事件循环末尾补对齐：此时纸的 y 和滚动条 range 都已定下来。"""
         if self._loading or self._syncing:
-            return
-        if not self.editor.hasFocus():
             return
         blk = self.editor.textCursor().block()
         if not blk.isValid():

@@ -550,6 +550,64 @@ class PaperView(QScrollArea):
         bar.setValue(target)
         return True
 
+    def follow_line(self, line_no: int, tol: int = 6) -> bool:
+        """把预览对齐到光标所在的那张纸（而不是硬把这一行钉在屏底）。
+
+        光标联动以前只按「光标行的相对高度」摆位置：光标贴着编辑区
+        底边时，右边也把那一行放到视口最底（95% 处）——那一行本身
+        是「跟上了」，可它下面的半页被屏幕裁掉，等于没看到。这里换
+        成两层保底：
+
+        1. 光标所在的那张纸整页放得进视口：优先让整页都在视野里
+           （已经整页可见就不动，否则把纸摆到视口中央）。用户在写
+           哪一页，右边就完整看到哪一页。
+        2. 那张纸比视口还高（自动切页切出来的长段代码 / 长表）：
+           保证光标行落在视口中部偏上（约 45% 处）——它下面还有
+           一半多的屏幕显示后续内容；行已经在视口中段就不动，免得
+           每敲一字右边都抖。
+
+        返回有没有真的滚。
+        """
+        if not self._blocks:
+            return False
+        h = self.viewport().height()
+        if h <= 0:
+            return False
+        bar = self.verticalScrollBar()
+        top = bar.value()
+        i = self.page_of_line(line_no)
+        blk = self._blocks[i]
+        page_top = blk.y()
+        page_h = blk.height()
+        # 1) 整页装得下：整页可见优先
+        if page_h <= h:
+            # 用实际纸张卡片（含上下边距）的几何，不要只看纸顶 y——
+            # 高出来的那部分 (page_h > card 高) 是卡片下沿，屏幕裁掉的
+            # 正是它。以前只比 y 到 y+page_h，把卡片的多余高度漏了。
+            card_top = blk.y()
+            card_bot = card_top + page_h
+            if top <= card_top and card_bot <= top + h:
+                return False
+            target = max(0, card_top - (h - page_h) // 2)
+            if abs(top - target) <= tol:
+                return False
+            bar.setValue(target)
+            return True
+        # 2) 页比视口高：光标行放在中段（下面留一半多）
+        # 先看「整张卡片是否有一部分被裁」——比视口高的纸永远裁，
+        # 那就只要求卡片顶部在视野里、光标行在中段偏上，保证下面
+        # 至少还能看到那行往下的一大截，而不是贴着底边被切掉。
+        y = self.line_y(line_no)
+        lo = top + int(h * 0.15)
+        hi = top + int(h * 0.72)
+        if lo <= y <= hi:
+            return False
+        target = max(0, y - int(h * 0.45))
+        if abs(top - target) <= tol:
+            return False
+        bar.setValue(target)
+        return True
+
     def scroll_to_heading_text(self, text: str, line_no: int = -1) -> None:
         """滚到标题「text」——按标题文字在版面上定位，不是按行号。
 
