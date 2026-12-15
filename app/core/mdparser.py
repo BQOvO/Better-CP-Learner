@@ -788,11 +788,14 @@ def split_pages(text: str, page_lines: int = PAGE_LINES) -> list[Page]:
                 # 它渲染出来是空的，新的一页从它下一行干净地开始。
                 forced_end = i + 1
                 break
-            # `[TOC]` 一行会展开成整张目录——按标题条数估算它占几行，
-            # 不然一页只有一行占位、实际排出来却是十几条，整页溢出。
+            # `[TOC]` 一行会展开成整张目录——按**它后面**的标题条数估算
+            # 它占几行（跟 _fill_toc 一个口径：目录只收它后面的标题，
+            # 按全篇标题算会把目录页估得偏高、白空一截），不然一页只有
+            # 一行占位、实际排出来却是十几条，整页溢出。
             line_cost = _unit_cost(lines[i])
             if not inside_flags[i] and _TOC_RE.match(lines[i]):
-                line_cost = 1.0 + 0.9 * max(1, len(headings))
+                after = sum(1 for ln, _lv, _tx in headings if ln > i)
+                line_cost = 1.0 + 0.9 * max(1, after)
             if cost + line_cost > page_lines and i > start:
                 if i in candidates:
                     last_good = i
@@ -855,18 +858,46 @@ def _fill_toc(pages: list[Page], headings: list[tuple[int, int, str]]) -> None:
                 if b.kind == "toc":
                     b.toc = []
         return
-    entries: list[tuple[int, str, int, int]] = []
+
+    # 先把「标题 -> 第几页」算好。目录条目里带的页码就是这个页码。
+    pages_of: list[tuple[int, int, str, int]] = []
     for line_no, level, text in headings:
         pg_no = 1
         for i, pg in enumerate(pages):
             if pg.start_line <= line_no < pg.end_line:
                 pg_no = i + 1
                 break
-        entries.append((level, text, line_no, pg_no))
+        pages_of.append((line_no, level, text, pg_no))
+
+    # 每个 `[TOC]` 只收**它自己后面**的标题：目录不该把 `[TOC]` 之前的
+    # 「前言」「目录」这些标题也收进去（那样 `## 目录` 自己还会出现在
+    # 目录里）。所以得知道这个 toc 块对应原文哪一行。
+    #
+    # `Page.text` 是切这页时的原文片段，按行拆开找 `[TOC]` 行、按出现
+    # 顺序对应该页里的 toc 块——同一个页里写两个 `[TOC]` 也不会串。
     for pg in pages:
-        for b in pg.blocks:
-            if b.kind == "toc":
-                b.toc = list(entries)
+        pg_lines = pg.text.split("\n")
+        inside = _fence_flags(pg_lines)
+        toc_lines = [
+            pg.start_line + off
+            for off, line in enumerate(pg_lines)
+            if _TOC_RE.match(line) and not inside[off]
+        ]
+        # 手造出来的 toc 块（解析时不是从 `[TOC]` 行来的）数量可能对
+        # 不上，这时退回「全给」，别让它空着。
+        for idx, b in enumerate(x for x in pg.blocks if x.kind == "toc"):
+            if idx < len(toc_lines):
+                cut = toc_lines[idx]
+                b.toc = [
+                    (lv, tx, ln, pno)
+                    for (ln, lv, tx, pno) in pages_of
+                    if ln > cut
+                ]
+            else:
+                b.toc = [
+                    (lv, tx, ln, pno)
+                    for (ln, lv, tx, pno) in pages_of
+                ]
 
 
 def _page_title(blocks: list[Block], index: int) -> str:
