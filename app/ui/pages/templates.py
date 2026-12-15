@@ -738,13 +738,16 @@ class TemplatesPage(QWidget):
         #   3. 块级          列表、待办、引用、代码块
         #   4. 插入与分隔    表格、链接、目录、分页、分隔线
         #
-        # 只留写算法板子常用的：撤销/重做交给 Ctrl+Z/Y，H4–H6、删除线、
-        # 下划线、公式、缩进、图片这些很少用的收掉，工具栏才不挤。
-        # 颜色/上下标/居中这些是 HTML 语法，已随 HTML 支持一起拿掉。
+        # 只留写算法板子常用的：撤销/重做交给 Ctrl+Z/Y、删除线、下划线、
+        # 公式、缩进、图片这些很少用的收掉，工具栏才不挤。
+        # HTML 已经支持回来了（见 mdparser），正文里的 HTML 标签照样认。
         groups = [
             [("h1", "一级标题  # ", "h1"),
              ("h2", "二级标题  ## ", "h2"),
              ("h3", "三级标题  ### ", "h3"),
+             ("h4", "四级标题  #### ", "h4"),
+             ("h5", "五级标题  ##### ", "h5"),
+             ("h6", "六级标题  ###### ", "h6"),
              ("eraser", "变回正文（去掉行首的 # / - / 1. / >）", "plain")],
 
             [("bold", "粗体  **文字**", "bold"),
@@ -774,6 +777,9 @@ class TemplatesPage(QWidget):
             "h1": lambda: self._prefix("# "),
             "h2": lambda: self._prefix("## "),
             "h3": lambda: self._prefix("### "),
+            "h4": lambda: self._prefix("#### "),
+            "h5": lambda: self._prefix("##### "),
+            "h6": lambda: self._prefix("###### "),
             "plain": self._strip_prefix,
             "ul": lambda: self._prefix("- "),
             "ol": lambda: self._prefix("1. "),

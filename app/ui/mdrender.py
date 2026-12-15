@@ -566,8 +566,18 @@ def _render_block(b: Block) -> str:
     if b.kind == "table":
         return _render_table(b, body_px)
 
-    # -- 自动目录（`[TOC]`）--
+    # -- 原样 HTML 块 --
+    #
+    # 写模板时从别处贴进来的 `<div style="...">`、`<table>` 之类。
+    # 清洗在解析阶段（mdparser.sanitize_html）就做完了，这里直接输出，
+    # 不再转义——否则用户看到的又是标签字面量。
+    if b.kind == "html":
+        return (
+            f'<div style="margin:{6 * q:.0f}px 0 {10 * q:.0f}px 0; '
+            f'color:{tn.text};">{b.raw}</div>'
+        )
 
+    return ""
 
 def _code_html(b: Block) -> str:
     """代码块正文，带语法着色。
@@ -675,6 +685,11 @@ def _inline(spans: list[Span]) -> str:
     out: list[str] = []
     for sp in spans:
         if not sp.text:
+            continue
+        if sp.html:
+            # 行内 HTML 标签（`<span style=...>`、`<br>` 等）：解析阶段
+            # 已经洗过，直接原样透传，不再 `_esc`。
+            out.append(sp.text)
             continue
         txt = _esc(sp.text).replace("\n", "<br>")
 
