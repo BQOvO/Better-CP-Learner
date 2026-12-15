@@ -851,6 +851,10 @@ class TemplatesPage(QWidget):
         # 才不会自己乱跳。
         self.editor.verticalScrollBar().valueChanged.connect(
             self._sync_page_from_cursor)
+        # 光标在编辑区里跑到视野外面（敲字敲到屏底、方向键往下走、
+        # 点工具栏插东西把光标挪走），预览也得跟着走——不然只会按
+        # 「视口最顶上那行」联动，光标溜下去以后右边还停在上头。
+        self.editor.cursorPositionChanged.connect(self._on_cursor_moved)
         ev.addWidget(self.editor, 1)
 
     def _build_preview(self) -> None:
@@ -1332,6 +1336,43 @@ class TemplatesPage(QWidget):
         # 上面滚预览的时候把 _syncing 按住了，「预览滚到第几页」那条
         # 通知被挡掉了；但编辑区滚到第 20 页、页码条还停在第 1 页，
         # 看着就是坏的。这里自己把页码补上，不动编辑区（不然又滚回去）。
+        self._page = self.preview.current_page() + 1
+        self._mark_current_chip()
+
+    def _on_cursor_moved(self) -> None:
+        """光标挪了：要是它跑出了编辑区的可见范围，预览跟过去。"""
+        if self._syncing or self._loading:
+            return
+        self._sync_editor_to_cursor()
+
+    def _cursor_in_view(self) -> bool:
+        """光标当前在编辑区视野里吗（按光标矩形算，不是按行号猜）。"""
+        try:
+            r = self.editor.cursorRect()
+            h = self.editor.viewport().height()
+        except Exception:  # noqa: BLE001
+            return True
+        return -2 <= r.top() and r.bottom() <= h + 2
+
+    def _sync_editor_to_cursor(self) -> None:
+        """把预览滚到光标所在的那一行（如果还没在视野里）。
+
+        只认光标这个「我现在写到哪儿」的锚点：左边看着哪儿就用滚动条
+        联动，写的时候看的是光标。光标本来就在视野里就不动预览，免得
+        每打一个字、每按一下方向键右边都抖一下。
+        """
+        if self._syncing or self._loading:
+            return
+        if self._cursor_in_view():
+            return
+        blk = self.editor.textCursor().block()
+        if not blk.isValid():
+            return
+        self._syncing = True
+        try:
+            self.preview.scroll_to_line(blk.blockNumber())
+        finally:
+            self._syncing = False
         self._page = self.preview.current_page() + 1
         self._mark_current_chip()
 
