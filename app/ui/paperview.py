@@ -461,6 +461,56 @@ class PaperView(QScrollArea):
             max(0, blk.y() + int(round(PAD_TOP * blk.scale())) + off
                 - SPACE.MD))
 
+    def line_y(self, line_no: int) -> int:
+        """第 line_no 行在整摞纸里的绝对 y（像素，从第一张纸顶算起）。"""
+        if not self._blocks:
+            return 0
+        i = self.page_of_line(line_no)
+        blk = self._blocks[i]
+        try:
+            local = max(0, int(line_no) - self._pages[i].start_line)
+            off = blk.line_offset(local)
+        except (IndexError, AttributeError):  # noqa: BLE001
+            off = 0
+        return blk.y() + int(round(PAD_TOP * blk.scale())) + off
+
+    def line_visible(self, line_no: int, top_margin: int = 8,
+                     bottom_margin: int = 24) -> bool:
+        """这一行眼下在预览的视野里吗。"""
+        if not self._blocks:
+            return True
+        y = self.line_y(line_no)
+        bar = self.verticalScrollBar()
+        top = bar.value()
+        h = self.viewport().height()
+        if h <= 0:
+            return True
+        return top + top_margin <= y <= top + h - bottom_margin
+
+    def ensure_line_visible(self, line_no: int) -> bool:
+        """把这一行留在预览视野里：本来就在就不动，出去了才滚。
+
+        出去的那一行放到视野偏下（写的时候光标往下走，把新内容
+        摆在眼前而不是顶到最上面）或偏上（光标往上翻回去）。
+        返回有没有真的滚。
+        """
+        if not self._blocks:
+            return False
+        y = self.line_y(line_no)
+        bar = self.verticalScrollBar()
+        top = bar.value()
+        h = self.viewport().height()
+        if h <= 0:
+            return False
+        if top + 8 <= y <= top + h - 24:
+            return False
+        if y < top + 8:
+            target = y - int(h * 0.2)
+        else:
+            target = y - int(h * 0.78)
+        bar.setValue(max(0, target))
+        return True
+
     def scroll_to_heading_text(self, text: str, line_no: int = -1) -> None:
         """滚到标题「text」——按标题文字在版面上定位，不是按行号。
 

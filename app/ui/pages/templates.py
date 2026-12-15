@@ -1319,18 +1319,26 @@ class TemplatesPage(QWidget):
     def _sync_page_from_cursor(self) -> None:
         """编辑区在滚，预览跟着滚到同一个位置。
 
-        用 firstVisibleBlock 取「视口最上面那一行」，再换成预览里的
-        像素位置。这样左边滚到哪儿，右边就是同一段——不是按页对齐，
-        是按行对齐，页是右边自己的事。
+        光标还在编辑区视野里：那是「写」的时候 Qt 带着滚动走，预览
+        跟光标所在的那一行（不是跟视口顶上的行，不然光标都快敲到
+        屏底，右边还停在上面几行）。光标跑出视野了：那是他在滚着看
+        别处，预览跟「视口最上面那一行」走。
         """
         if self._syncing or self._loading:
             return
-        blk = self.editor.firstVisibleBlock()
+        in_view = self._cursor_in_view()
+        if in_view:
+            blk = self.editor.textCursor().block()
+        else:
+            blk = self.editor.firstVisibleBlock()
         if not blk.isValid():
             return
         self._syncing = True
         try:
-            self.preview.scroll_to_line(blk.blockNumber())
+            if in_view:
+                self.preview.ensure_line_visible(blk.blockNumber())
+            else:
+                self.preview.scroll_to_line(blk.blockNumber())
         finally:
             self._syncing = False
         # 上面滚预览的时候把 _syncing 按住了，「预览滚到第几页」那条
@@ -1355,24 +1363,25 @@ class TemplatesPage(QWidget):
         return -2 <= r.top() and r.bottom() <= h + 2
 
     def _sync_editor_to_cursor(self) -> None:
-        """把预览滚到光标所在的那一行（如果还没在视野里）。
+        """把预览滚到光标所在的那一行（如果它不在预览视野里）。
 
-        只认光标这个「我现在写到哪儿」的锚点：左边看着哪儿就用滚动条
-        联动，写的时候看的是光标。光标本来就在视野里就不动预览，免得
-        每打一个字、每按一下方向键右边都抖一下。
+        判断的是「在**预览**里看不看得见」，不是「在编辑区视野里」。
+        Qt 自己会保证光标在编辑区可见，拿编辑区视口去判永远是 True，
+        等于这条联动从来没跑过。光标在预览里出去了才滚，滚到留有余量
+        的位置，免得每敲一个字右边就抖一下。
         """
         if self._syncing or self._loading:
-            return
-        if self._cursor_in_view():
             return
         blk = self.editor.textCursor().block()
         if not blk.isValid():
             return
         self._syncing = True
         try:
-            self.preview.scroll_to_line(blk.blockNumber())
+            moved = self.preview.ensure_line_visible(blk.blockNumber())
         finally:
             self._syncing = False
+        if not moved:
+            return
         self._page = self.preview.current_page() + 1
         self._mark_current_chip()
 
@@ -1580,7 +1589,18 @@ class TemplatesPage(QWidget):
         finally:
             self._syncing = False
         self.editor.set_page_breaks([p.start_line for p in self._pages[1:]])
-        self._page = max(1, min(self._page, max(1, len(self._pages))))
+        # 重排之后页和行的像素位置都变了：光标这行可能被挤出了预览视野
+        # （敲字敲到屏底那会儿），再对齐一次。只在编辑区有焦点时做——
+        # 人正滚着预览看别处，不该被编辑区里的旧光标拽回去。
+        if self.editor.hasFocus():
+            cur_blk = self.editor.textCursor().block()
+            if cur_blk.isValid() and self._cursor_in_view():
+                self._syncing = True
+                try:
+                    self.preview.ensure_line_visible(cur_blk.blockNumber())
+                finally:
+                    self._syncing = False
+        self._page = self.preview.current_page() + 1
         self._rebuild_pager()
         self._rebuild_headings()
         self._update_status()
