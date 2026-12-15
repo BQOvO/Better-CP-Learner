@@ -511,6 +511,45 @@ class PaperView(QScrollArea):
         bar.setValue(max(0, target))
         return True
 
+    def center_line(self, line_no: int, ratio: float = 0.78) -> None:
+        """无条件把第 line_no 行放到视野偏下（默认 78% 处）。
+
+        跟 ensure_line_visible 的区别：那个是「看见就不动」，
+        重排 / 切页之后同一个像素已经不是同一行了，必须无条件对齐一次。
+        """
+        if not self._blocks:
+            return
+        h = self.viewport().height()
+        if h <= 0:
+            return
+        y = self.line_y(line_no)
+        r = max(0.1, min(0.9, float(ratio)))
+        self.verticalScrollBar().setValue(max(0, y - int(h * r)))
+
+    def sync_line(self, line_no: int, ratio: float = 0.78,
+                  tol: int = 10) -> bool:
+        """把第 line_no 行摆到预览视口高度 ratio 的位置。
+
+        跟 `ensure_line_visible` 不一样：那个是「在视野里就不动」，光标
+        已经挪到某页最下方了，右边还停在页中间——看着像跟了，其实没
+        对上。这里按同一个相对高度对齐：编辑区光标在屏底多少，预览里
+        这一行就在屏底多少；差的不到 tol 像素就懒得动，免得每敲一字
+        右边都抖。返回有没有真的滚。
+        """
+        if not self._blocks:
+            return False
+        h = self.viewport().height()
+        if h <= 0:
+            return False
+        y = self.line_y(line_no)
+        r = max(0.03, min(0.95, float(ratio)))
+        target = max(0, y - int(h * r))
+        bar = self.verticalScrollBar()
+        if abs(bar.value() - target) <= tol:
+            return False
+        bar.setValue(target)
+        return True
+
     def scroll_to_heading_text(self, text: str, line_no: int = -1) -> None:
         """滚到标题「text」——按标题文字在版面上定位，不是按行号。
 
@@ -556,11 +595,17 @@ class PaperView(QScrollArea):
             blk.view.anchor_link_clicked.connect(self.anchor_link_clicked)
             # 插在最后那个 stretch 之前
             self._lay.insertWidget(self._lay.count() - 1, blk)
+            # 新造的控件默认是藏着的，布局会跳过隐藏控件——不 show 出来，
+            # 这张纸的 y() 就一直报 0，紧接着按行定位会把预览拽回第一页。
+            blk.show()
             self._blocks.append(blk)
         flush_deletes()
         total = len(self._blocks)
         for i, blk in enumerate(self._blocks):
             blk.set_page_number(i, total)
+        # 刚重建时布局要等事件循环才把每张纸摆到位，每张纸的 y() 还报 0。
+        # 紧接着按行定位（打字 → 重排 → 对齐光标行）拿到的是 0，预览就
+        # 被一把拽回第一页。这里当场把布局算一遍，几何立刻是真的。
         self._relayout()
 
     def _relayout(self) -> None:
@@ -578,6 +623,10 @@ class PaperView(QScrollArea):
             self._apply_zoom()
             for blk in self._blocks:
                 blk.fit(w)
+            # 布局默认要等事件循环才把每张纸挪到位；在那之前 blk.y()
+            # 全是 0，紧接着的“按行定位”就会算出一个贴着顶的坐标，
+            # 把预览一把拽回第一页。这里当场激活一次，几何立刻是真的。
+            self._lay.activate()
             # 重排会让总高变，尽量停在原来看的地方
             bar.setValue(keep)
         finally:

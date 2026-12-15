@@ -665,6 +665,14 @@ class TemplatesPage(QWidget):
         self._save_timer.setInterval(AUTOSAVE_MS)
         self._save_timer.timeout.connect(lambda: self._save())
 
+        # 重排之后「当场」算出来的纸坐标是上一版的（滚动条 range 要等
+        # 事件循环才更新），对齐会被夹回旧位置。推一帧到事件循环末尾
+        # 再对一次，那时每张纸的 y 和滚动条总量都是真的。
+        self._align_timer = QTimer(self)
+        self._align_timer.setSingleShot(True)
+        self._align_timer.setInterval(0)
+        self._align_timer.timeout.connect(self._align_preview_to_cursor)
+
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
@@ -1347,12 +1355,6 @@ class TemplatesPage(QWidget):
         self._page = self.preview.current_page() + 1
         self._mark_current_chip()
 
-    def _on_cursor_moved(self) -> None:
-        """光标挪了：要是它跑出了编辑区的可见范围，预览跟过去。"""
-        if self._syncing or self._loading:
-            return
-        self._sync_editor_to_cursor()
-
     def _cursor_in_view(self) -> bool:
         """光标当前在编辑区视野里吗（按光标矩形算，不是按行号猜）。"""
         try:
@@ -1362,28 +1364,94 @@ class TemplatesPage(QWidget):
             return True
         return -2 <= r.top() and r.bottom() <= h + 2
 
+    def _cursor_ratio(self) -> float:
+        """光标在编辑区视野里的相对高度（0 顶 1 底）。"""
+        try:
+            r = self.editor.cursorRect()
+            h = max(1, self.editor.viewport().height())
+            return max(0.03, min(0.95, r.top() / float(h)))
+        except Exception:  # noqa: BLE001
+            return 0.78
+
     def _sync_editor_to_cursor(self) -> None:
-        """把预览滚到光标所在的那一行（如果它不在预览视野里）。
+        """把预览滚到光标所在的那一行，按编辑区里的相对高度对齐。
 
         判断的是「在**预览**里看不看得见」，不是「在编辑区视野里」。
         Qt 自己会保证光标在编辑区可见，拿编辑区视口去判永远是 True，
-        等于这条联动从来没跑过。光标在预览里出去了才滚，滚到留有余量
-        的位置，免得每敲一个字右边就抖一下。
+        等于这条联动从来没跑过。
+
+        对齐用的是光标在编辑区视口里的百分比：光标贴着编辑区底边敲字，
+        右边对应的那一行也得落到预览的底边附近；光标在编辑区中下部，
+        预览也在中下部。以前是「在视野里就不动」，光标到了屏底、右边
+        还停在页中间——看着像跟了，其实差着半页。
+
+        光标行在源文本里已经落到预览之外时（比如段落长到被纸裁了），
+        `line_y` 会夹到能到的位置，反正先把它拽进视野。
         """
         if self._syncing or self._loading:
             return
         blk = self.editor.textCursor().block()
         if not blk.isValid():
             return
+        ratio = self._cursor_ratio()
         self._syncing = True
         try:
-            moved = self.preview.ensure_line_visible(blk.blockNumber())
+            moved = self.preview.sync_line(blk.blockNumber(), ratio)
         finally:
             self._syncing = False
         if not moved:
             return
         self._page = self.preview.current_page() + 1
         self._mark_current_chip()
+
+    def _park_cursor_preview(self) -> None:
+        """重排/重切页之后，把预览重新对齐到光标那一行。
+
+        `_refresh_preview` 里 set_markdown 会保住滚动条像素位置，但切页
+        一变整摞纸的高度就变了，同一个像素已经不在同一行上；而且
+        `ensure_line_visible` 只在光标行出了视野才滚——重排后它可能
+        刚好「还在视野里但已经不是那一行」。所以这里无条件对齐一次，
+        按编辑区里光标的相对高度放（不能写死 0.78：光标贴着编辑区
+        底边时它在 0.95，右边却把那一行放在 0.78，看着就是没对上）。
+        """
+        if self._loading:
+            return
+        blk = self.editor.textCursor().block()
+        if not blk.isValid():
+            return
+        ratio = self._cursor_ratio()
+        self._syncing = True
+        try:
+            self.preview.sync_line(blk.blockNumber(), ratio, tol=0)
+        finally:
+            self._syncing = False
+        self._page = self.preview.current_page() + 1
+        self._mark_current_chip()
+
+    def _align_preview_to_cursor(self) -> None:
+        """事件循环末尾补对齐：此时纸的 y 和滚动条 range 都已定下来。"""
+        if self._loading or self._syncing:
+            return
+        if not self.editor.hasFocus():
+            return
+        blk = self.editor.textCursor().block()
+        if not blk.isValid():
+            return
+        self._sync_editor_to_cursor()
+        self._page = self.preview.current_page() + 1
+        self._mark_current_chip()
+
+    def _on_cursor_moved(self) -> None:
+        """光标挪了：预览跟到光标那一行。
+
+        顺手也调一下编辑区滚动：光标在编辑区视野里时 Qt 自己会滚；
+        光标跑出视野（比如直接在长文里点一下、或者按了跳转）时，
+        一个 `ensureCursorVisible` 也没有的话，光标就躲在屏外。
+        """
+        if self._syncing or self._loading:
+            return
+        self.editor.ensureCursorVisible()
+        self._sync_editor_to_cursor()
 
     def _build_status(self) -> QWidget:
         """底部一行：状态点 + 文字，右边导出。
@@ -1590,16 +1658,19 @@ class TemplatesPage(QWidget):
             self._syncing = False
         self.editor.set_page_breaks([p.start_line for p in self._pages[1:]])
         # 重排之后页和行的像素位置都变了：光标这行可能被挤出了预览视野
-        # （敲字敲到屏底那会儿），再对齐一次。只在编辑区有焦点时做——
-        # 人正滚着预览看别处，不该被编辑区里的旧光标拽回去。
+        # （敲字敲到屏底那会儿），也可能还「在视野里」但已经不是那一行。
+        # 编辑区有焦点、而且光标确实在编辑区视野里时才对齐——人正滚着
+        # 预览看别处，不该被编辑区里的旧光标拽回去。
         if self.editor.hasFocus():
             cur_blk = self.editor.textCursor().block()
             if cur_blk.isValid() and self._cursor_in_view():
-                self._syncing = True
-                try:
-                    self.preview.ensure_line_visible(cur_blk.blockNumber())
-                finally:
-                    self._syncing = False
+                self._park_cursor_preview()
+                self._sync_editor_to_cursor()
+                # 重建/重排刚发生，滚动条的最大值和每张纸里排好的
+                # 行偏移都要等这一轮事件循环才最终定下来；此刻算出来
+                # 的 y 还是上一版的，对齐完很快又被滚动条的 rangeChanged
+                # 夹回旧位置。推到事件循环末尾再对一次。
+                self._align_timer.start(0)
         self._page = self.preview.current_page() + 1
         self._rebuild_pager()
         self._rebuild_headings()

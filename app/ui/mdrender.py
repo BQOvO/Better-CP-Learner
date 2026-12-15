@@ -183,6 +183,7 @@ class MdView(QTextBrowser):
         self._blocks: list[Block] = []
         self._paper = False
         self._zoom = 1.0
+        self._line_blocks: Optional[dict] = None
         # 页内锚点链接（href="#h0"）我们自己接管：Qt 也会跳，但我们
         # 还要知道「点了第几个标题」——这样能把编辑器的光标一起带过去。
         self.setOpenLinks(False)
@@ -233,23 +234,69 @@ class MdView(QTextBrowser):
         self._repaint()
 
     def line_offset(self, line_no: int) -> int:
-        """第 line_no 行（从 0 数）离文档顶端多少像素。
+        """第 line_no 行（页内源行号，从 0 数）离文档顶端多少像素。
 
-        编辑区那边是按行滚的，预览这边只有排好版之后的像素坐标——
-        要联动就得有个换算。用文档布局给的块矩形，比按行高乘行数准
-        （标题、表格、代码块都不止一行高）。
-
-        行号越界就当 0：宁可滚回顶，别抛异常把整个预览搞崩。
+        编辑区按源行号走，下面几个东西却都不占文档块：空行、`<a id>`、
+        围栏行、被吃掉的注释……直接拿行号当 Qt 文档块号查，越往后偏得
+        越多，查不到就落回 0 → 预览滚到页顶，看着就是「没跟上」。
+        所以渲染时给每个块打了 `L行号` 锚点，这里顺着锚点找回文档块。
         """
         try:
+            ln = int(line_no)
             doc = self.document()
-            blk = doc.findBlockByNumber(int(line_no))
-            if not blk.isValid():
+            blk = self._line_block(ln)
+            if blk is None:
+                # 锚点没找到：可能落在被跳过的行上（空行/锚点行/围栏行）。
+                # 找它前面最近一个有锚点的块。
+                blk = self._nearest_line_block(ln)
+            if blk is None:
                 return 0
             rect = doc.documentLayout().blockBoundingRect(blk)
             return int(rect.top())
         except Exception:  # noqa: BLE001
             return 0
+
+    def _line_block(self, ln: int):
+        """带 `L{ln}` 锚点的那个文档块；没有就 None。"""
+        cache = getattr(self, "_line_blocks", None)
+        if cache is None or cache.get("_sig") != id(self.document()):
+            cache = self._build_line_index()
+            self._line_blocks = cache
+        b = cache.get(ln)
+        if b is not None and not b.isValid():
+            cache = self._build_line_index()
+            self._line_blocks = cache
+            b = cache.get(ln)
+        return b
+
+    def _nearest_line_block(self, ln: int):
+        """往前找最近的锚点。找不到再往后退一步——一般只有 `L0` 了。"""
+        for k in range(ln - 1, -1, -1):
+            b = self._line_block(k)
+            if b is not None:
+                return b
+        return None
+
+    def _build_line_index(self) -> dict:
+        """扫一遍文档，把 `L<行号>` 锚点映射到文档块。"""
+        out: dict = {"_sig": id(self.document())}
+        try:
+            doc = self.document()
+            b = doc.begin()
+            while b.isValid():
+                it = b.begin()
+                while not it.atEnd():
+                    frag = it.fragment()
+                    for name in frag.charFormat().anchorNames():
+                        if name.startswith("L") and name[1:].isdigit():
+                            k = int(name[1:])
+                            if k not in out:
+                                out[k] = b
+                    it += 1
+                b = b.next()
+        except Exception:  # noqa: BLE001
+            pass
+        return out
 
     def heading_offset(self, text: str) -> Optional[int]:
         """按标题文字找它在版面上的 y 坐标（页面内像素）。
@@ -342,6 +389,8 @@ class MdView(QTextBrowser):
     def _repaint(self) -> None:
         bar = self.verticalScrollBar()
         keep = bar.value()
+        # 内容重排后锚点位置全变了，源行→块的索引必须作废
+        self._line_blocks = None
         with paper_zoom(self._zoom):
             self.document().setDefaultFont(self._base_font())
             if self._paper:
@@ -389,6 +438,11 @@ def heading_anchor(index: int) -> str:
     return f"h{index}"
 
 
+def source_anchor(line_no: int) -> str:
+    """页内第 line_no 行那个块的锚点名。"""
+    return f"L{int(line_no)}"
+
+
 def render_html(blocks: list[Block]) -> str:
     """Block 列表 -> 一段带内联样式的 HTML。"""
     q = _q()
@@ -432,11 +486,16 @@ def render_html(blocks: list[Block]) -> str:
             )
             continue
 
+        # 这个是「一级页内锚点」，链接点了跳到标题；预览和目录用它。
         if b.kind == "heading":
-            # 每个标题挂一个锚点。目录侧用 href="#h0" 这类链接跳过来，
-            # 由 Qt 自己滚——我们不算位置，也就不会因为行高估错而偏。
             parts.append(f'<a name="{heading_anchor(h_index)}"></a>')
             h_index += 1
+
+        # 源行锚点：编辑器光标按源行号走，预览里得知道这一行在版面的哪儿。
+        # 空行、`<a id>`、围栏行都不占文档块，源行号跟文档块号根本不是一回事，
+        # 以前拿行号当块号查，查不到就返回 0，预览只能滚到页顶。
+        if b.line >= 0:
+            parts.append(f'<a name="{source_anchor(b.line)}"></a>')
 
         parts.append(_render_block(b))
         i += 1
@@ -547,7 +606,7 @@ def _render_block(b: Block) -> str:
             f'padding:{13 * q:.0f}px {15 * q:.0f}px;">'
             f'<pre style="font-family:Consolas; font-size:{mono_px:.1f}px; '
             f'color:{tn.text}; margin:0; white-space:pre-wrap;">'
-            f'{_code_html(b)}</pre>'
+            f'{_code_html_anchored(b)}</pre>'
             f'</td></tr></table>'
         )
 
@@ -599,6 +658,39 @@ def _code_html(b: Block) -> str:
             out.append(esc)
         else:
             out.append(f'<span style="color:{color};">{esc}</span>')
+    return "".join(out)
+
+
+def _code_html_anchored(b: Block) -> str:
+    """代码块正文，逐行打源行锚点。
+
+    光标常常停在代码块中间，只给整块开头打锚点的话，块里每一行
+    还是只能落到块顶——预览还是「跟了但没对上」。所以这里按行切：
+    第 k 行正文前面塞一个 `L(块起始行 + 1 + k)` 锚点，行间用 \n
+    让 Qt 把它们排成独立的文档块（<br> 会把整段并成一个块，锚点
+    全挤在块顶）。
+    """
+    if not b.lines:
+        return ""
+    from app.core import cpphl
+
+    colors = _syn_colors()
+    start = b.line if b.line >= 0 else -1
+    out: list[str] = []
+    for k, line in enumerate(b.lines):
+        if start >= 0:
+            # 围栏那一行在块顶锚点上了；正文第一行是 start+1
+            out.append(f'<a name="{source_anchor(start + 1 + k)}"></a>')
+        toks = cpphl.tokenize(line, b.lang)
+        for text, kind in toks:
+            esc = _esc(text)
+            color = colors.get(kind, colors["plain"])
+            if kind == "plain":
+                out.append(esc)
+            else:
+                out.append(f'<span style="color:{color};">{esc}</span>')
+        if k + 1 < len(b.lines):
+            out.append("\n")
     return "".join(out)
 
 

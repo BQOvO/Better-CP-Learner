@@ -113,6 +113,11 @@ class Block:
     raw: str = ""
     # kind == "toc" 时的条目：(级别, 标题文字, 全局行号, 所在页码从 1 数)。
     toc: list[tuple[int, str, int, int]] = field(default_factory=list)
+    # 这个块在**本页源文本**里的起始行号（从 0 数）。分页时每页单独 parse，
+    # 所以它是页内行号。编辑器光标按源行号走，预览这边要靠它把源行号
+    # 换成版面位置——空行、`<a id>` 和围栏行都不占文档块，两边对不上号。
+    # 0 行也算有效，所以「没记」用 -1。
+    line: int = -1
 
 
 # ---------------------------------------------------------------------------
@@ -658,7 +663,7 @@ def parse(text: str, quote_level: int = 0) -> list[Block]:
         # 目录占位：一行 `[TOC]`。先占个空块，等整篇切完页，
         # split_pages 会把全篇标题和页码填进它的 `toc` 里。
         if _TOC_RE.match(line):
-            blocks.append(Block("toc"))
+            blocks.append(Block("toc", line=i))
             i += 1
             continue
 
@@ -673,7 +678,7 @@ def parse(text: str, quote_level: int = 0) -> list[Block]:
             raw = "\n".join(lines[i:j])
             cleaned = sanitize_html(raw).strip()
             if cleaned:
-                blocks.append(Block("html", raw=cleaned))
+                blocks.append(Block("html", raw=cleaned, line=i))
             i = j
             continue
 
@@ -687,6 +692,7 @@ def parse(text: str, quote_level: int = 0) -> list[Block]:
         # 必须在列表之后判断？不——必须在**列表之前**排除掉列表项里的
         # 缩进，所以这里要求「4 空格缩进 + 不是列表项」。
         if _INDENT_CODE_RE.match(line) and not _UL_RE.match(line.lstrip()):
+            code_start = i
             body2: list[str] = []
             while i < n:
                 cur = lines[i]
@@ -708,12 +714,13 @@ def parse(text: str, quote_level: int = 0) -> list[Block]:
                     break
             while body2 and not body2[-1].strip():
                 body2.pop()
-            blocks.append(Block("code", lang="", lines=body2))
+            blocks.append(Block("code", lang="", lines=body2, line=code_start))
             continue
 
         # 围栏代码块：里面的东西一个字都不解析
         m = _FENCE_RE.match(line)
         if m:
+            fence_line = i
             fence = m.group(2)
             lang = m.group(3)
             body: list[str] = []
@@ -726,12 +733,12 @@ def parse(text: str, quote_level: int = 0) -> list[Block]:
                     break
                 body.append(lines[i])
                 i += 1
-            blocks.append(Block("code", lang=lang, lines=body))
+            blocks.append(Block("code", lang=lang, lines=body, line=fence_line))
             continue
 
         # 分隔线（必须在列表之前判断：`- - -` 会被当成列表）
         if _HR_RE.match(line):
-            blocks.append(Block("hr"))
+            blocks.append(Block("hr", line=i))
             i += 1
             continue
 
@@ -739,12 +746,14 @@ def parse(text: str, quote_level: int = 0) -> list[Block]:
         m = _HEADING_RE.match(line)
         if m:
             blocks.append(Block(
-                "heading", _split_inline(m.group(2)), level=len(m.group(1))))
+                "heading", _split_inline(m.group(2)), level=len(m.group(1)),
+                line=i))
             i += 1
             continue
 
         # 表格：当前行带竖线，下一行是分隔行
         if "|" in line and i + 1 < n and _TABLE_SEP_RE.match(lines[i + 1]):
+            table_start = i
             head = _table_cells(line)
             aligns = [_align_of(c) for c in _table_cells(lines[i + 1])]
             rows: list[list[list[Span]]] = []
@@ -756,22 +765,30 @@ def parse(text: str, quote_level: int = 0) -> list[Block]:
             # 对齐数组补齐到列数
             while len(aligns) < len(head):
                 aligns.append("left")
-            blocks.append(Block("table", rows=rows, aligns=aligns[:len(head)]))
+            blocks.append(Block("table", rows=rows, aligns=aligns[:len(head)],
+                                line=table_start))
             continue
 
         # 引用：连着几行 > 合成一块
         if _QUOTE_RE.match(line):
             quota: list[str] = []
+            quota_lines: list[int] = []
             while i < n:
                 mq = _QUOTE_RE.match(lines[i])
                 if not mq:
                     break
                 quota.append(mq.group(1))
+                quota_lines.append(i)
                 i += 1
             # 引用内部再按块解析一遍（题解里常见「引用一段代码」）。
             # 不用一个空的 quote 块包起来——直接把这些块的 quote_level 加一，
             # 渲染时按层缩进、画竖线，不会多出一个空框。
-            blocks.extend(parse("\n".join(quota), quote_level + 1))
+            inner = parse("\n".join(quota), quote_level + 1)
+            # 内部块的行号是相对引用首行的，换回本页行号。
+            for b in inner:
+                if b.line >= 0:
+                    b.line = quota_lines[min(b.line, len(quota_lines) - 1)]
+            blocks.extend(inner)
             continue
 
         # 列表
@@ -812,11 +829,13 @@ def parse(text: str, quote_level: int = 0) -> list[Block]:
                     ordered=ordered, marker=marker,
                     depth=min(indent // 2, 4),
                     checked=checked,
+                    line=i,
                 ))
                 i += 1
             continue
 
         # 普通段落：一直吃到空行或者下一个块的开头
+        para_start = i
         para: list[str] = []
         while i < n and lines[i].strip():
             l2 = lines[i]
@@ -843,7 +862,7 @@ def parse(text: str, quote_level: int = 0) -> list[Block]:
             merged.extend(_split_inline(piece))
             if k < len(para) - 1:
                 merged.append(Span("\n" if hard else " "))
-        blocks.append(Block("para", merged))
+        blocks.append(Block("para", merged, line=para_start))
 
     # 本层新建的块还没标引用层数（默认 0）；从嵌套 parse 回来的块已经标好了，
     # 它们是非 0 的，别覆盖。
