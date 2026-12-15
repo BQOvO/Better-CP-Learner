@@ -44,6 +44,7 @@ from PySide6.QtWidgets import (
 
 from app.core import mdexport as X
 from app.core import mdpages
+from app.core import mdparser as M
 from app.core.mdparser import PAGE_BREAK
 from app.ui.paperview import PaperView
 from app.ui.state import AppState
@@ -336,20 +337,36 @@ class ToolBtn(QPushButton):
     以前用 `↶` `☑` `🔗` 这类字符，问题有三个：字体不一定有那个字形
     （🔗 直接是豆腐块）、粗细差太多排一行像捡来的、还分不清
     `•` 和 `1.`。自己画能保证线宽留白一致，换主题只换一个颜色。
+
+    悬停提示自己管：Qt 默认要停 ~700ms 才弹，人早就把鼠标挪走了。
+    这里停 150ms 就弹；鼠标离开立刻收。
     """
+
+    TIP_DELAY_MS = 150
 
     def __init__(self, icon_kind: str, tip: str = "",
                  parent: Optional[QWidget] = None) -> None:
         super().__init__("", parent)
         self._kind = icon_kind
-        if tip:
-            self.setToolTip(tip)
+        self._tip = tip
+        self._tip_timer = QTimer(self)
+        self._tip_timer.setSingleShot(True)
+        self._tip_timer.setInterval(self.TIP_DELAY_MS)
+        self._tip_timer.timeout.connect(self._show_tip)
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedSize(30, 28)
         self.setFocusPolicy(Qt.NoFocus)   # 点完焦点要留在编辑器里
         self.setIconSize(QSize(18, 18))
         self._apply_icon()
         self.setStyleSheet(self.qss())
+
+    def _show_tip(self) -> None:
+        if not self._tip or not self.underMouse():
+            return
+        from PySide6.QtWidgets import QToolTip
+
+        QToolTip.showText(self.mapToGlobal(self.rect().bottomLeft()),
+                          self._tip, self)
 
     def _apply_icon(self) -> None:
         from app.ui import icons
@@ -360,9 +377,15 @@ class ToolBtn(QPushButton):
         from app.ui import icons
 
         self.setIcon(icons.make_icon(self._kind, 18, P.txt))
+        if self._tip:
+            self._tip_timer.start()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802
+        from PySide6.QtWidgets import QToolTip
+
+        self._tip_timer.stop()
+        QToolTip.hideText()
         self._apply_icon()
         super().leaveEvent(event)
 
@@ -437,6 +460,137 @@ class Editor(QPlainTextEdit):
     def restyle(self) -> None:
         self._apply_qss()
         self.viewport().update()
+
+    # -- 代码块里的输入辅助 --------------------------------------------------
+
+    CODE_INDENT = "    "
+
+    def _in_code_fence(self) -> bool:
+        """光标当前所在的行是不是在 ``` / ~~~ 围栏**内部**。
+
+        围栏行本身（```cpp 和收尾的 ```）不算内部——在那一行按回车
+        就让它走正常的换行，别往围栏上套代码缩进。
+        """
+        blk = self.textCursor().block()
+        doc = self.document()
+        fence = ""
+        n = blk.blockNumber()
+        for i in range(n + 1):
+            s = doc.findBlockByNumber(i).text().strip()
+            last = i == n
+            if fence:
+                if s.startswith(fence) and set(s) <= {fence[0]}:
+                    if last:
+                        return False
+                    fence = ""
+                elif last:
+                    return True
+            else:
+                m = re.match(r"^(`{3,}|~{3,})", s)
+                if m:
+                    if last:
+                        return False
+                    fence = m.group(1)
+        return False
+
+    def _indent_selected_lines(self, dedent: bool = False) -> None:
+        """给选中的几行（或光标所在行）一起加/减一级缩进。"""
+        cur = self.textCursor()
+        doc = self.document()
+        sb = doc.findBlock(cur.selectionStart())
+        eb = doc.findBlock(cur.selectionEnd())
+        blocks = []
+        b = sb
+        while b.isValid():
+            blocks.append(b)
+            if b == eb:
+                break
+            b = b.next()
+        cur.beginEditBlock()
+        # 从后往前改，前面各行的位置就不会被打乱
+        for blk in reversed(blocks):
+            t = blk.text()
+            if dedent:
+                k = 0
+                while (k < len(self.CODE_INDENT) and k < len(t)
+                       and t[k] == " "):
+                    k += 1
+                if not k:
+                    continue
+                c = QTextCursor(blk)
+                c.setPosition(blk.position())
+                c.setPosition(blk.position() + k,
+                              QTextCursor.MoveMode.KeepAnchor)
+                c.insertText("")
+            else:
+                if not t.strip():
+                    continue
+                c = QTextCursor(blk)
+                c.setPosition(blk.position())
+                c.insertText(self.CODE_INDENT)
+        cur.endEditBlock()
+        self.setTextCursor(cur)
+
+    def _smart_enter(self) -> None:
+        """代码块里回车：跟着上一行缩进，行尾是开括号再进一级。"""
+        cur = self.textCursor()
+        if cur.hasSelection():
+            cur.removeSelectedText()
+        text = self.toPlainText()
+        pos = cur.position()
+        ls = text.rfind("\n", 0, pos) + 1
+        before = text[ls:pos]
+        indent = before[:len(before) - len(before.lstrip(" \t"))]
+        body = before.lstrip(" \t").rstrip()
+        if body.endswith(("{", "(", "[")):
+            indent += self.CODE_INDENT
+        elif (body.startswith(("}", ")", "]"))
+              and indent.endswith(self.CODE_INDENT)):
+            indent = indent[:-len(self.CODE_INDENT)]
+        cur.beginEditBlock()
+        cur.insertText("\n" + indent)
+        cur.endEditBlock()
+        self.setTextCursor(cur)
+
+    def keyPressEvent(self, e) -> None:  # noqa: N802
+        if self._in_code_fence() and not (e.modifiers() & Qt.ControlModifier):
+            key = e.key()
+            shift = bool(e.modifiers() & Qt.ShiftModifier)
+            if key == Qt.Key_Tab:
+                cur = self.textCursor()
+                if cur.hasSelection() or shift:
+                    self._indent_selected_lines(dedent=shift)
+                else:
+                    cur.beginEditBlock()
+                    cur.insertText(self.CODE_INDENT)
+                    cur.endEditBlock()
+                    self.setTextCursor(cur)
+                return
+            if key == Qt.Key_Backtab:
+                self._indent_selected_lines(dedent=True)
+                return
+            if key in (Qt.Key_Return, Qt.Key_Enter) and not shift:
+                self._smart_enter()
+                return
+            if key == Qt.Key_BraceRight and e.modifiers() == Qt.NoModifier:
+                cur = self.textCursor()
+                if not cur.hasSelection():
+                    text = self.toPlainText()
+                    pos = cur.position()
+                    ls = text.rfind("\n", 0, pos) + 1
+                    before = text[ls:pos]
+                    # 行首只有缩进且够一级：先退一级再打 `}`，
+                    # 这样 `{` 回车后直接敲右括号就能对齐。
+                    if (not before.strip()
+                            and before.endswith(self.CODE_INDENT)):
+                        cur.beginEditBlock()
+                        cur.setPosition(pos - len(self.CODE_INDENT))
+                        cur.setPosition(pos,
+                                        QTextCursor.MoveMode.KeepAnchor)
+                        cur.insertText("")
+                        cur.endEditBlock()
+                        self.setTextCursor(cur)
+        super().keyPressEvent(e)
 
     # -- 分页线 ------------------------------------------------------------
 
@@ -579,81 +733,59 @@ class TemplatesPage(QWidget):
         #
         # 编排原则：按「写一张速查表时的实际顺序」摆，最常用的靠左。
         # 分四组，组间一条竖线：
-        #   1. 历史          撤销 / 重做
-        #   2. 标题          一到六级，含「正文」（去掉标题）
-        #   3. 行内样式      粗斜删下、代码、高亮、公式
-        #   4. 块级与插入    列表、待办、引用、缩进、代码块、表格、链接、
-        #                    图片、分页
+        #   1. 标题          H1–H3 + 变回正文
+        #   2. 行内样式      粗斜、行内代码、高亮
+        #   3. 块级          列表、待办、引用、代码块
+        #   4. 插入与分隔    表格、链接、目录、分页、分隔线
         #
-        # 之前只有 h1/h2/h3，写长一点的速查表到第四级标题就没按钮了，
-        # 只能手敲 `####`。这一版补齐到六级，并加了一个「正文」钮——
-        # 标题写错了要退回普通段落，没有这个钮只能手动删井号。
+        # 只留写算法板子常用的：撤销/重做交给 Ctrl+Z/Y，H4–H6、删除线、
+        # 下划线、公式、缩进、图片这些很少用的收掉，工具栏才不挤。
+        # 颜色/上下标/居中这些是 HTML 语法，已随 HTML 支持一起拿掉。
         groups = [
-            [("undo", "撤销  Ctrl+Z", "undo"),
-             ("redo", "重做  Ctrl+Y", "redo")],
-
             [("h1", "一级标题  # ", "h1"),
              ("h2", "二级标题  ## ", "h2"),
              ("h3", "三级标题  ### ", "h3"),
-             ("h4", "四级标题  #### ", "h4"),
-             ("h5", "五级标题  ##### ", "h5"),
-             ("h6", "六级标题  ###### ", "h6"),
              ("eraser", "变回正文（去掉行首的 # / - / 1. / >）", "plain")],
 
             [("bold", "粗体  **文字**", "bold"),
              ("italic", "斜体  *文字*", "italic"),
-             ("strike", "删除线  ~~文字~~", "strike"),
-             ("underline", "下划线  <u>文字</u>", "underline"),
              ("code", "行内代码  `代码`", "code"),
-             ("highlight", "高亮  ==文字==", "highlight"),
-             ("math", "行内公式  $O(n\\log n)$", "math")],
+             ("highlight", "高亮  ==文字==", "highlight")],
 
             [("ul", "无序列表", "ul"),
              ("ol", "有序列表", "ol"),
              ("task", "待办事项  - [ ]", "task"),
              ("quote", "引用  >", "quote"),
-             ("indent", "增加缩进  Tab", "indent"),
-             ("outdent", "减少缩进  Shift+Tab", "outdent"),
-             ("codeblock", "代码块（带语言）", "codeblock"),
-             ("table", "表格", "table"),
+             ("codeblock", "代码块（带语言）", "codeblock")],
+
+            [("table", "表格", "table"),
              ("link", "链接  [文字](地址)", "link"),
-             ("image", "图片  ![说明](地址)", "image"),
+             ("toc", "目录：在这里插 [TOC]，自动列出全篇标题和页码", "toc"),
              ("page", "分页符：光标处强制换一页（连按两次 = 留一整张空白页）"
                       "  Ctrl+Enter", "pagebreak"),
              ("hr", "分隔线  ---", "hr")],
         ]
 
         handlers = {
-            # 不能直接写 self.editor.undo——工具栏在编辑器之前建出来，
-            # 那时候 self.editor 还不存在。用 lambda 拖到点击时再取。
-            "undo": lambda: self.editor.undo(),
-            "redo": lambda: self.editor.redo(),
             "bold": lambda: self._wrap("**", "**"),
             "italic": lambda: self._wrap("*", "*"),
-            "strike": lambda: self._wrap("~~", "~~"),
-            "underline": lambda: self._wrap("<u>", "</u>"),
             "code": lambda: self._wrap("`", "`"),
             "highlight": lambda: self._wrap("==", "=="),
-            "math": lambda: self._wrap("$", "$"),
             "h1": lambda: self._prefix("# "),
             "h2": lambda: self._prefix("## "),
             "h3": lambda: self._prefix("### "),
-            "h4": lambda: self._prefix("#### "),
-            "h5": lambda: self._prefix("##### "),
-            "h6": lambda: self._prefix("###### "),
             "plain": self._strip_prefix,
             "ul": lambda: self._prefix("- "),
             "ol": lambda: self._prefix("1. "),
             "task": lambda: self._prefix("- [ ] "),
             "quote": lambda: self._prefix("> "),
-            "indent": lambda: self._indent(1),
-            "outdent": lambda: self._indent(-1),
             "codeblock": self._insert_codeblock,
             "table": self._insert_table,
             "hr": lambda: self._insert_block("\n---\n"),
             "pagebreak": self._insert_pagebreak,
             "link": self._insert_link,
             "image": self._insert_image,
+            "toc": self._insert_toc,
         }
 
         self._tool_buttons: list[ToolBtn] = []
@@ -768,6 +900,10 @@ class TemplatesPage(QWidget):
         # 点预览正文里的标题锚点（如果有人写了 #h0 这种链接）也跟过去
         self.preview.page_changed.connect(self._on_preview_page)
         self.preview.zoom_changed.connect(self._on_preview_zoom)
+        # [TOC] 里的条目、页内链接：点一下跳到对应行
+        self.preview.line_link_clicked.connect(self._jump_to_line)
+        # 手写目录里的 `<a id=...>` 锚点：点一下翻到锚点那一页
+        self.preview.anchor_link_clicked.connect(self._jump_to_anchor)
         pv.addWidget(self.preview, 1)
         pv.addWidget(self._build_pager())
 
@@ -971,6 +1107,30 @@ class TemplatesPage(QWidget):
         line_no = self.heading_combo.itemData(index)
         if line_no is None or line_no < 0:
             return
+        self._jump_to_heading_line(line_no)
+
+    def _jump_to_anchor(self, name: str) -> None:
+        """手写目录 `<a id="item-1-1">` 那种：翻到锚点那页再滚过去。
+
+        锚点一般贴着它的标题写（`<a id=...>` 后空行再接标题），所以找到
+        锚点行以后，顺手把行号再往下挪到紧跟着的那个标题上——不然翻过去
+        落在纸边一行空的地方，看着像没跳。
+        """
+        name = (name or "").strip()
+        if not name:
+            return
+        text = self.editor.toPlainText()
+        line_no = M.anchor_line(text, name)
+        if line_no < 0:
+            # 没有这个锚点：宁可不动，也别莫名其妙把人翻到别处。
+            return
+        lines = text.split("\n")
+        j = line_no + 1
+        while j < len(lines) and not lines[j].strip():
+            j += 1
+        if j < len(lines) and _HEAD_RE.match(lines[j]):
+            self._jump_to_heading_line(j)
+            return
         self._jump_to_line(line_no)
 
     def _jump_to_line(self, line_no: int) -> None:
@@ -988,10 +1148,59 @@ class TemplatesPage(QWidget):
         doc = self.editor.document()
         blk = doc.findBlockByNumber(int(line_no))
         if blk.isValid():
-            cur = self.editor.textCursor()
-            cur.setPosition(blk.position())
-            self.editor.setTextCursor(cur)
-            self.editor.centerCursor()
+            # 光标定位到行头。这里不能碰滚动条——编辑器滚动会触发
+            # _sync_page_from_cursor，反过来把预览推回「编辑器最顶上那行」
+            # 所在的页头，跳到锚点就被拉走。所以按住 _syncing，用
+            # centerCursor 让 Qt 自己把光标所在行滚到视野里（离得远时
+            # blockBoundingGeometry 拿不到准坐标，自己算会算偏）。
+            self._syncing = True
+            try:
+                cur = self.editor.textCursor()
+                cur.setPosition(blk.position())
+                self.editor.setTextCursor(cur)
+                self.editor.centerCursor()
+            finally:
+                self._syncing = False
+        # 预览已经滚到锚点所在的那一页了；页码条也得跟着报对，
+        # 不然跳到第 18 页、底下还写着 1。
+        self._page = self.preview.current_page() + 1
+        self._mark_current_chip()
+
+    def _jump_to_heading_line(self, line_no: int) -> None:
+        """跳到标题所在行：预览按**标题文字**在版面上找位置，别按行号。
+
+        源文本行号跟 Qt 文档块号不是一回事（空行、`<a id>` 在渲染里
+        不占块），拿行号硬算会落到标题下面几行——跳到 5.1 LCA 结果
+        顶上露的是 5.1 前面的那段。标题文字是唯一的，拿它去版面上找，
+        落点准得多。
+        """
+        text = self.editor.toPlainText()
+        lines = text.split("\n")
+        want = ""
+        if 0 <= line_no < len(lines):
+            m = _HEAD_RE.match(lines[line_no])
+            if m:
+                want = m.group(3).strip()
+                want = re.sub(r"\s+#+\s*$", "", want).strip()
+        self._syncing = True
+        try:
+            self.preview.scroll_to_heading_text(want, line_no)
+        finally:
+            self._syncing = False
+
+        doc = self.editor.document()
+        blk = doc.findBlockByNumber(int(line_no))
+        if blk.isValid():
+            self._syncing = True
+            try:
+                cur = self.editor.textCursor()
+                cur.setPosition(blk.position())
+                self.editor.setTextCursor(cur)
+                self.editor.centerCursor()
+            finally:
+                self._syncing = False
+        self._page = self.preview.current_page() + 1
+        self._mark_current_chip()
 
     def _rebuild_pager(self) -> None:
         """按预览算出来的页刷新页码条。
@@ -1114,6 +1323,11 @@ class TemplatesPage(QWidget):
             self.preview.scroll_to_line(blk.blockNumber())
         finally:
             self._syncing = False
+        # 上面滚预览的时候把 _syncing 按住了，「预览滚到第几页」那条
+        # 通知被挡掉了；但编辑区滚到第 20 页、页码条还停在第 1 页，
+        # 看着就是坏的。这里自己把页码补上，不动编辑区（不然又滚回去）。
+        self._page = self.preview.current_page() + 1
+        self._mark_current_chip()
 
     def _build_status(self) -> QWidget:
         """底部一行：状态点 + 文字，右边导出。
@@ -1240,7 +1454,10 @@ class TemplatesPage(QWidget):
         打开又是「什么都没有」，人分不清是自己没写还是程序丢了。
         """
         text = mdpages.load_doc(self.state.store)
-        fresh = not text.strip()
+        # 只有库里**从没存过任何一份模板**时才塞新手稿。
+        # 「存过但当前是空的」是人家自己清掉的，再塞 STARTER 回去
+        # 就成更新/切页把板子重置成默认了。
+        fresh = not mdpages.has_saved_doc(self.state.store)
         if fresh:
             text = STARTER
 
@@ -1585,6 +1802,27 @@ class TemplatesPage(QWidget):
             r")+"
         )
 
+    def _insert_toc(self) -> None:
+        """在光标处插一个 `[TOC]` 目录标记。
+
+        标记自己占一行，独立成段。生成目录是渲染时的事——它会把全篇
+        标题和各自页码列出来，点一下能跳过去，所以目录永远和正文同步。
+        """
+        cur = self.editor.textCursor()
+        doc = self.editor.document()
+        pos = cur.position()
+        text = doc.toPlainText()
+        before = text[:pos]
+        after = text[pos:]
+        head = "" if (not before or before.endswith("\n")) else "\n"
+        tail = "" if (not after or after.startswith("\n")) else "\n"
+        cur.beginEditBlock()
+        cur.setPosition(pos)
+        cur.insertText(f"{head}[TOC]{tail}")
+        cur.endEditBlock()
+        self.editor.setTextCursor(cur)
+        self.editor.setFocus()
+
     def _insert_block(self, text: str) -> None:
         cur = self.editor.textCursor()
         cur.beginEditBlock()
@@ -1594,20 +1832,66 @@ class TemplatesPage(QWidget):
         self.editor.setFocus()
 
     def _insert_codeblock(self) -> None:
-        cur = self.editor.textCursor()
-        sel = cur.selectedText().replace("\u2029", "\n")
+        """插入一个空代码块。
 
-        if sel:
-            body = f"\n```cpp\n{sel}\n```\n"
-            cur.beginEditBlock()
-            cur.insertText(body)
-            cur.endEditBlock()
+        没有选区时插一对 ```cpp 围栏、中间留一行空行，光标落在块里面
+        那一行，直接打字就行。
+
+        有选区就把选中的文字包进去；光标停在有字的行中间时，挪到这行
+        末尾另起一段，别把一行劈两半。
+        """
+        cur = self.editor.textCursor()
+        text = self.editor.document().toPlainText()
+        had_sel = cur.hasSelection()
+
+        if had_sel:
+            start = cur.selectionStart()
+            end = cur.selectionEnd()
+            inner = text[start:end]
         else:
-            cur.beginEditBlock()
-            cur.insertText("\n```cpp\n\n```\n")
-            cur.endEditBlock()
-            pos = cur.position() - 5
-            cur.setPosition(max(0, pos))
+            start = end = cur.position()
+            blk = self.editor.document().findBlock(start)
+            if blk.isValid() and blk.text().strip():
+                start = end = blk.position() + len(blk.text())
+            inner = ""
+
+        before = text[:start]
+        after = text[end:]
+
+        # 上面补空行：空文档/文首不补；已经空了一行也不重复补。
+        if not before:
+            head = ""
+        elif before.endswith("\n\n"):
+            head = ""
+        elif before.endswith("\n"):
+            head = "\n"
+        else:
+            head = "\n\n"
+
+        # 下面同理：围栏收尾后至少有个换行，后面还有字就再空一行。
+        if not after:
+            tail = "\n"
+        elif after.startswith("\n\n"):
+            tail = ""
+        elif after.startswith("\n"):
+            tail = "\n"
+        else:
+            tail = "\n\n"
+
+        block = f"```cpp\n{inner}\n```" if not inner.endswith("\n") \
+            else f"```cpp\n{inner}```"
+        cur.beginEditBlock()
+        cur.setPosition(start)
+        cur.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        cur.insertText(head + block + tail)
+        cur.endEditBlock()
+
+        # 空块时把光标放进围栏里面那一行；包选区时停在块后面。
+        if had_sel:
+            pos = start + len(head) + len(block) + len(tail)
+        else:
+            pos = start + len(head) + len("```cpp\n")
+        cur.setPosition(pos)
         self.editor.setTextCursor(cur)
         self.editor.setFocus()
 

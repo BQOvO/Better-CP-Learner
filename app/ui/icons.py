@@ -440,6 +440,56 @@ def _draw_close(p: QPainter, c: QColor) -> None:
     p.drawLine(QPointF(13.0, 5.0), QPointF(5.0, 13.0))
 
 
+def _draw_color(p: QPainter, c: QColor) -> None:
+    """文字颜色：一个 A，下面压一条色带。"""
+    _text(p, "A", 12, True, False, c, -2.0)
+    p.setPen(_pen(c, 2.4, cap=Qt.RoundCap))
+    p.drawLine(QPointF(4.4, 14.6), QPointF(13.6, 14.6))
+
+
+def _draw_sup(p: QPainter, c: QColor) -> None:
+    """上标：x 加一个抬高的 2。"""
+    _text(p, "x", 11, False, False, c, 2.2)
+    f = QFont("Microsoft YaHei UI")
+    f.setPixelSize(8)
+    f.setBold(True)
+    p.setFont(f)
+    p.setPen(c)
+    p.drawText(QRectF(8.6, 0.4, 8, 8), Qt.AlignCenter, "2")
+
+
+def _draw_sub(p: QPainter, c: QColor) -> None:
+    """下标：x 加一个压低的 2。"""
+    _text(p, "x", 11, False, False, c, -2.2)
+    f = QFont("Microsoft YaHei UI")
+    f.setPixelSize(8)
+    f.setBold(True)
+    p.setFont(f)
+    p.setPen(c)
+    p.drawText(QRectF(8.6, 9.0, 8, 8), Qt.AlignCenter, "2")
+
+
+def _draw_center(p: QPainter, c: QColor) -> None:
+    """居中：三条长短不一但中心对齐的横线。"""
+    p.setPen(_pen(c, 1.6, cap=Qt.RoundCap))
+    p.drawLine(QPointF(3.0, 5.2), QPointF(15.0, 5.2))
+    p.drawLine(QPointF(5.2, 9.0), QPointF(12.8, 9.0))
+    p.drawLine(QPointF(3.8, 12.8), QPointF(14.2, 12.8))
+
+
+def _draw_toc(p: QPainter, c: QColor) -> None:
+    """目录：左边一根竖线分三支，每支后面跟一条标题线。"""
+    p.setPen(_pen(c, 1.4, cap=Qt.RoundCap))
+    p.drawLine(QPointF(4.2, 3.6), QPointF(4.2, 14.4))
+    for y, x2 in ((5.4, 14.2), (9.0, 12.2), (12.6, 13.4)):
+        p.drawLine(QPointF(4.2, y), QPointF(6.6, y))
+        p.drawLine(QPointF(8.2, y), QPointF(x2, y))
+    p.setBrush(c)
+    p.setPen(Qt.NoPen)
+    for y in (5.4, 9.0, 12.6):
+        p.drawEllipse(QPointF(7.4, y), 0.7, 0.7)
+
+
 _DRAW: dict[str, Callable[[QPainter, QColor], None]] = {
     "undo": _draw_undo,
     "redo": _draw_redo,
@@ -472,4 +522,9 @@ _DRAW: dict[str, Callable[[QPainter, QColor], None]] = {
     "link": _draw_link,
     "close": _draw_close,
     "book": _draw_book,
+    "color": _draw_color,
+    "sup": _draw_sup,
+    "sub": _draw_sub,
+    "center": _draw_center,
+    "toc": _draw_toc,
 }

@@ -33,9 +33,8 @@
     [文字](链接)  <http://自动链接>
     段落里**行尾两个空格**才算换行，这是 Markdown 的规矩
     `==高亮==` 是个非标准扩展，但写题解时标重点很顺手，就留下了
-    `<u>下划线</u>` / `<span style="color:...">` 这类内联 HTML 支持透传；
-    块级 HTML（`<div>`、`<table>` 等）整块原样保留，分页时不会拆开。
-    危险标签（script/style/iframe）和事件属性会被清掉，`<img>` 不接。
+    `<u>下划线</u>` 保留（工具栏下划线按钮用它）；
+    手写锚点 `<a id="item-1-1"></a>` 只认作跳转目标，不参与排版。
 
 中间结构是一棵扁平的列表：Block(kind, ...) + Span(text, style)。
 渲染层拿到它就能按主题上色，也方便后面做「导出成 HTML」。
@@ -43,12 +42,9 @@
 
 from __future__ import annotations
 
-import html as _html
 import re
 from dataclasses import dataclass, field
 from typing import Optional
-
-_html_escape = _html.escape
 
 # ---------------------------------------------------------------------------
 # 行内样式
@@ -78,16 +74,13 @@ class Span:
     # 但 Qt 的富文本里显示不了本地图片，所以渲染层按链接画——
     # 至少点得开，不会像之前那样把 `!` 剩在正文里。
     image: bool = False
-    # 行内 HTML 标签（`<span style=...>`、`<br>` 等）。text 里存的是标签
-    # 本身，渲染时原样输出、不转义；中间的正文仍然照常解析 Markdown。
-    html: bool = False
 
 
 @dataclass
 class Block:
     """一个块级元素。
 
-    kind 取值：heading / para / code / quote / list / hr / table / html / blank
+    # kind 取值：heading / para / code / quote / list / hr / table / toc
     """
 
     kind: str
@@ -108,8 +101,8 @@ class Block:
     # 被几层引用包着。0 = 不在引用里。渲染时按它缩进、画左边竖线，
     # 而不是用一个空的 quote 块把里面撑起来——那样会多画一个空框。
     quote_level: int = 0
-    # kind == "html" 时整块原样保留的 HTML 源码（已清洗）。
-    raw: str = ""
+    # kind == "toc" 时的条目：(级别, 标题文字, 全局行号, 所在页码从 1 数)。
+    toc: list[tuple[int, str, int, int]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -151,293 +144,46 @@ _URL_RE = re.compile(r"(?<![\w(])(https?://[^\s<>)\]]+)")
 # 它只在两个地方有事：切页时强制断开，以及编辑器里画那条分页虚线。
 PAGE_BREAK = "<!-- pagebreak -->"
 _PAGE_BREAK_RE = re.compile(r"^\s*<!--\s*pagebreak\s*-->\s*$", re.I)
+# 目录占位：单独一行 `[TOC]`（也认 `[[toc]]`，两边大小写都行）。
+# 渲染时按整篇的标题列出来，每条带页码，点页码跳到对应行——
+# 导出 PDF 时走同一条渲染路，所以纸上的目录也有页码。
+_TOC_RE = re.compile(r"^\s*(?:\[toc\]|\[\[toc\]\])\s*$", re.I)
 # 一般的整行 HTML 注释，解析时直接跳过（不显示成正文）。
 _COMMENT_RE = re.compile(r"^\s*<!--.*?-->\s*$")
 
-# ---------------------------------------------------------------------------
-# 内联/块级 HTML
-# ---------------------------------------------------------------------------
-#
-# 模板编辑器里允许直接写 HTML：工具栏的「下划线」本来就是 `<u>`，可用户
-# 从别处贴一段 `<span style="color:...">`、`<table>`、`<center>` 进来时，
-# 以前会被 `html.escape` 原样显示成标签。这里只放行 Qt 富文本认得、
-# 写速查表用得着的那批标签；`<script>`、`<iframe>`、事件属性一律清掉，
-# 不用为了一份本地模板把整个富文本引擎的口子全打开。
-
-# 行内也认、块级也认的标签
-HTML_TAGS = frozenset("""
-a abbr b big blockquote br caption center cite code col colgroup dd del
-details div dl dt em fieldset figcaption figure font footer h1 h2 h3 h4 h5 h6
-header hr i ins kbd li main mark nav ol p pre q s section small span strike
-strong sub summary sup table tbody td tfoot th thead tr u ul var
-""".split())
-
-# 一行以这些标签开头时，整块当作 HTML 块保留，不再按 Markdown 解析
-_HTML_BLOCK_TAGS = frozenset("""
-address article aside blockquote center details div dl dt dd fieldset
-figcaption figure footer h1 h2 h3 h4 h5 h6 header hr li main nav ol p pre
-section summary table tbody td tfoot th thead tr ul
-""".split())
-
-# 这些标签连内容一起丢掉
-_DROP_BLOCK_TAGS = frozenset(
-    "script style iframe object embed noscript template textarea select svg math".split())
-
-# 空标签，不需要闭合
-_HTML_VOID_TAGS = frozenset(
-    "area base br col embed hr img input link meta param source track wbr".split())
-
-# 只留这些属性，其余全删（`on*` 事件处理器自然也就没了）
-_HTML_ATTRS = frozenset("""
-style color face size align valign width height border cellpadding cellspacing
-colspan rowspan bgcolor href title start type
-""".split())
-
-_HTML_TAG_OPEN_RE = re.compile(r"^<\s*(/?)\s*([A-Za-z][A-Za-z0-9-]*)(?=[\s/>]|$)")
-_HTML_ATTR_RE = re.compile(
-    r"""([A-Za-z_:][-A-Za-z0-9_:.]*)\s*(?:=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?""")
-_HTML_TAG_FULL_RE = re.compile(
-    r"<\s*(/?)\s*([A-Za-z][A-Za-z0-9-]*)((?:\s[^<>]*?)?)\s*(/?)\s*>", re.S)
-# 行内 HTML：只认「开头紧跟一个白名单标签」。中间隔了正文就不抢——
-# 不然像 `a < b 并且 c > d` 这种行会被当成 HTML。
-_INLINE_HTML_RE = re.compile(
-    r"</?(?:" + "|".join(sorted(HTML_TAGS, key=len, reverse=True))
-    + r")(?=[\s/>])(?:\s[^<>]*?)?/?>",
+# 手写锚点：`<a id="item-1-1"></a>`、`<a name="foo"></a>`。
+# 从别的板子（参考板子那种）整段贴进来时常见，写目录 `[快读](#item-1-1)`
+# 就是靠它配对。锚点名只认不惹事的字符，别让引号、尖括号混进来。
+_ANCHOR_RE = re.compile(
+    r"""<a\s+[^<>]*?\b(?:id|name)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'<>`]+))""",
     re.I)
+# 整行只有锚点标签（可能多个、可能带空格）。`<a id=...></a>` 这种。
+_ANCHOR_LINE_RE = re.compile(
+    r'''^\s*(?:<a\s+[^<>]*?\b(?:id|name)\s*=\s*(?:"[^"]+"|'[^']+'|[^\s"'<>`]+)'''
+    r'''\s*></a>\s*)+$''', re.I)
 
 
-def _clean_attrs(attrs: str) -> str:
-    """只留白名单属性；`onclick` 这种事件属性、`javascript:` 链接全清掉。"""
-    out: list[str] = []
-    for m in _HTML_ATTR_RE.finditer(attrs or ""):
-        name = m.group(1).lower()
-        if name not in _HTML_ATTRS:
+def collect_anchors(lines: list[str]) -> dict[str, int]:
+    """整篇里的手写锚点：锚点名 -> 所在行号（从 0 数）。
+
+    围栏代码块里的 `<a id=...>` 是字面量，不算锚点。
+    """
+    inside = _fence_flags(lines)
+    out: dict[str, int] = {}
+    for i, line in enumerate(lines):
+        if inside[i] or "<" not in line:
             continue
-        val = m.group(2)
-        if val is None:
-            val = m.group(3)
-        if val is None:
-            val = m.group(4)
-        if val is not None:
-            low = val.strip().lower()
-            if name == "href" and low.startswith("javascript:"):
-                continue
-            v = _html_escape(val, quote=True)
-            out.append(f'{name}="{v}"')
-        else:
-            out.append(name)
-    return (" " + " ".join(out)) if out else ""
+        for m in _ANCHOR_RE.finditer(line):
+            name = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+            if name and name not in out:
+                out[name] = i
+    return out
 
 
-# 这些标签只是「格式」，正文没什么可丢的，丢掉标签即可
-_DROP_TAG_KEEP_CONTENT = frozenset(
-    "html head body meta link title base input button option optgroup label font-script".split())
-
-
-def sanitize_html(raw: str) -> str:
-    """把一段块级 HTML 洗成能安全塞进 QTextDocument 的样子。
-
-    认得的标签留（属性过滤），不认得的标签整个删掉，危险标签连内容一起删。
-    文字部分原样保留。最后把带内边距/边框的块转成表格——见 `_boxify`。
-    """
-    src = raw or ""
-    # 危险标签连内容一起删（script/style 里是代码，不是给人看的正文）
-    for tag in _DROP_BLOCK_TAGS:
-        src = re.sub(rf"<\s*{tag}\b[^>]*>.*?<\s*/\s*{tag}\s*>", "", src,
-                     flags=re.I | re.S)
-        src = re.sub(rf"<\s*{tag}\b[^>]*/?>", "", src, flags=re.I)
-
-    # 洗之前先换盒子：这一步要看得到原本的 `style="..."`（引号还没转义），
-    # 洗完再看就只剩 `&quot;` 了，没法认。
-    src = _boxify(src)
-
-    out: list[str] = []
-    pos = 0
-    for m in _HTML_TAG_FULL_RE.finditer(src):
-        out.append(src[pos:m.start()])
-        cleaned = _clean_html_tag(m.group(0), src[m.end():])
-        if cleaned:
-            out.append(cleaned)
-        pos = m.end()
-    out.append(src[pos:])
-    return "".join(out)
-
-
-# 这些块级标签允许带「盒子」样式（内边距、边框、底色）
-_BOX_TAGS = ("div", "section", "article", "center", "blockquote",
-             "fieldset", "figure", "details", "p")
-_BOX_STYLE_RE = re.compile(r"padding\s*:\s*([^;\"]+)", re.I)
-_BOX_BORDER_RE = re.compile(r"border\s*:\s*([^;\"]+)", re.I)
-
-
-def _px_of(value: str) -> Optional[int]:
-    """`8px` / `8` / `0.5em` → 像素整数；认不出来返回 None。"""
-    m = re.match(r"\s*(-?\d+(?:\.\d+)?)\s*(px|pt|em|rem|%|)?", value or "")
-    if not m:
-        return None
-    n = float(m.group(1))
-    unit = (m.group(2) or "px").lower()
-    if unit in ("pt",):
-        n *= 96 / 72
-    elif unit in ("em", "rem"):
-        n *= 13.4
-    elif unit == "%":
-        return None
-    return int(round(n))
-
-
-def _boxify(src: str) -> str:
-    """把 `<div style="padding:16px; border:2px solid #888; background:...">`
-    改写成一张单格表格。
-
-    为什么非改不可：Qt 的富文本**不认** CSS 的 `padding` 和 `border`。
-    它认的是表格的 `cellpadding` / `border` 属性（和 `td` 上的底色）。
-    不改写的话，用户贴进来的「卡片」会变成一排贴边的字，边框整个不见，
-    看起来像没生效——这也是以前一堆人以为「HTML 没用」的原因。
-
-    只处理「内容里不再套同名标签」的最内层，一层层往外剥，最多十几轮。
-    """
-    for _ in range(24):
-        changed = False
-        for name in _BOX_TAGS:
-            pat = re.compile(
-                rf"<{name}\b([^>]*)>((?:(?!<\s*/?\s*{name}\b).)*?)</{name}\s*>",
-                re.I | re.S)
-            def repl(m: "re.Match[str]", _n: str = name) -> str:
-                attrs, body = m.group(1), m.group(2)
-                return _box_to_table(attrs, body)
-            new, n = pat.subn(repl, src)
-            if n:
-                src, changed = new, True
-        if not changed:
-            break
-    return src
-
-
-def _box_to_table(attrs: str, body: str) -> str:
-    """一个带样式的块 → 一张单格表格；没样式的原样返回。"""
-    sm = re.search(r"""style\s*=\s*(?:"([^"]*)"|'([^']*)')""", attrs or "", re.I)
-    if not sm:
-        return f"<div{attrs}>{body}</div>"
-    style = sm.group(1) if sm.group(1) is not None else (sm.group(2) or "")
-    pad = _BOX_STYLE_RE.search(style)
-    border = _BOX_BORDER_RE.search(style)
-    if not pad and not border:
-        # 只有底色/对齐这种，Qt 自己认得了，不用换。
-        return f"<div{attrs}>{body}</div>"
-
-    cell = 8
-    if pad:
-        px = _px_of(pad.group(1).split()[-1])
-        if px is not None:
-            cell = max(0, px)
-    # td 上保留除 padding 以外的样式：底色、字色、对齐、边框都要。
-    #
-    # 边框为什么留 style 里、而不用表格的 `border=` 属性：`td` 的
-    # `border:2px solid #888` Qt 是认的（`div` 上不认），颜色也能跟着走；
-    # 表格那个 `border` 属性画的是默认灰的立体框，两个一起用就成了
-    # 双层描边——所以属性给 0，只留 td 上那条。
-    td_style = _BOX_STYLE_RE.sub("", style)
-    td_style = re.sub(r";\s*;+", ";", td_style).strip().strip(";").strip()
-    td_attr = f' style="{td_style}"' if td_style else ""
-    return (f'<table width="100%" cellspacing="0" cellpadding="{cell}" '
-            f'border="0"><tr><td{td_attr}>{body}</td></tr></table>')
-
-
-def _clean_html_tag(tag: str, rest: str = "") -> str:
-    """清洗单个 HTML 标签；不在白名单里的返回空串。
-
-    rest 是这个标签后面的原文：`<span>` 后面没有 `</span>`，就按自闭合出，
-    不然 Qt 会把后面整段都当成这个标签的内容，样式一路吞下去。
-    """
-    m = _HTML_TAG_FULL_RE.match(tag)
-    if not m:
-        return ""
-    closing, name, attrs, self_close = m.group(1), m.group(2).lower(), m.group(3), m.group(4)
-    if name not in HTML_TAGS or name in _DROP_BLOCK_TAGS:
-        return ""
-    if name == "img":
-        return ""  # Qt 的富文本加载不了本地图片，留着也是坏图
-    if closing:
-        return f"</{name}>"
-    if self_close or name in _HTML_VOID_TAGS:
-        # 空标签（`<br>`、`<hr>` 这类）Qt 里写成 `<br>` 就够，别写成 `<br></br>`。
-        return f"<{name}{_clean_attrs(attrs)}>"
-    if not _needs_close(name, rest):
-        return f"<{name}{_clean_attrs(attrs)} />"
-    return f"<{name}{_clean_attrs(attrs)}>"
-
-
-def _needs_close(name: str, rest: str) -> bool:
-    """这个开标签在后面的文字里有没有对应的 `</name>`。没有就当它是自闭合的。"""
-    if not rest:
-        return False
-    return bool(re.search(rf"<\s*/\s*{re.escape(name)}\s*>", rest, re.I))
-
-
-def _html_block_start(line: str) -> Optional[str]:
-    """这一行是不是块级 HTML 的开头；是就返回标签名（小写）。"""
-    s = line.lstrip()
-    m = _HTML_TAG_OPEN_RE.match(s)
-    if not m:
-        return None
-    name = m.group(2).lower()
-    return name if name in _HTML_BLOCK_TAGS else None
-
-
-def _html_block_span(lines: list[str], i: int) -> int:
-    """从第 i 行开始的 HTML 块到哪一行结束（返回下一行下标）。"""
-    start = lines[i].lstrip()
-    m = _HTML_TAG_OPEN_RE.match(start)
-    if not m:
-        return i + 1
-    closing, name = m.group(1), m.group(2).lower()
-    if closing or name in _HTML_VOID_TAGS:
-        return i + 1
-    open_re = re.compile(rf"<\s*{re.escape(name)}\b", re.I)
-    close_re = re.compile(rf"<\s*/\s*{re.escape(name)}\s*>", re.I)
-    depth = 0
-    seen_open = False
-    j = i
-    n = len(lines)
-    while j < n:
-        line = lines[j]
-        if j > i and not line.strip():
-            # 块里夹空行、又还没闭合：当成写漏了闭合标签，别把后文全吞掉
-            return j
-        opens = len(open_re.findall(line))
-        closes = len(close_re.findall(line))
-        if opens:
-            seen_open = True
-        depth += opens - closes
-        if seen_open and depth <= 0:
-            return j + 1
-        j += 1
-    return n
-
-
-def _html_block_spans(lines: list[str]) -> list[tuple[int, int]]:
-    """文里所有块级 HTML 的 [起始行, 结束行)。"""
-    spans: list[tuple[int, int]] = []
-    i = 0
-    n = len(lines)
-    while i < n:
-        if _html_block_start(lines[i]):
-            j = _html_block_span(lines, i)
-            spans.append((i, j))
-            i = j
-            continue
-        i += 1
-    return spans
-
-
-def _html_flags(lines: list[str]) -> list[bool]:
-    """每一行是否属于块级 HTML（含首尾行）。"""
-    flags = [False] * len(lines)
-    for a, z in _html_block_spans(lines):
-        for k in range(a, min(z, len(lines))):
-            flags[k] = True
-    return flags
+def anchor_line(text: str, name: str) -> int:
+    """锚点 `name` 在整篇第几行；找不到返回 -1。"""
+    lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return collect_anchors(lines).get((name or "").strip(), -1)
 
 
 
@@ -447,9 +193,6 @@ def _split_inline(text: str, flags: int = 0,
 
     做法是「找到最靠前的一个标记，切开，递归处理两边」。
     递归深度受文本长度限制，正常题解不会嵌套十几层。
-
-    HTML 标签也在这条链里：行内标签原样留成一个 html=True 的 span
-    （渲染时不再转义），标签之间的文字照常走 Markdown。
     """
     if not text:
         return []
@@ -473,29 +216,6 @@ def _split_inline(text: str, flags: int = 0,
         if m and m.start() < best_pos:
             best_pos, best_rule, best_m = m.start(), name, m
 
-    # 行内 HTML。只收白名单里、以 `<tag` 或 `</tag` 开头的那一小段，
-    # 而且不能落在行内代码里——代码里的 `<` 是字面量。
-    #
-    # 自闭合的判断：`<span>` 后面得有 `</span>`，才按开标签留；
-    # 孤零零一个 `<span>` 没有收尾，就当它是个自闭合的装饰标签。
-    hm = _INLINE_HTML_RE.search(text)
-    while hm and hm.start() < best_pos:
-        # 前面如果有个还没闭合的反引号代码段，说明这个 `<` 在代码里。
-        if text.count("`", 0, hm.start()) % 2 != 0:
-            hm = _INLINE_HTML_RE.search(text, hm.end())
-            continue
-        tag = hm.group(0)
-        if not tag.startswith("</") and not tag.rstrip(">").endswith("/"):
-            name = re.match(r"<\s*([A-Za-z][A-Za-z0-9-]*)", tag)
-            if (name and tag.rstrip().endswith(">") and "=" in tag) and \
-                    not _needs_close(name.group(1), text[hm.end():]):
-                # 没有配对的闭合标签：不是想包一段文字，是个孤标签。
-                # 不动它，让它在 `_esc` 里按源码显示，免得吞掉后文样式。
-                hm = _INLINE_HTML_RE.search(text, hm.end())
-                continue
-        best_pos, best_rule, best_m = hm.start(), "html", hm
-        break
-
     if best_m is None:
         return [Span(text, flags, href)]
 
@@ -514,10 +234,6 @@ def _split_inline(text: str, flags: int = 0,
     elif best_rule == "autolink":
         url = best_m.group(1)
         out.append(Span(url, flags | UNDERLINE, url))
-    elif best_rule == "html":
-        cleaned = _clean_html_tag(best_m.group(0), text[best_m.end():])
-        if cleaned:
-            out.append(Span(cleaned, flags, href, html=True))
     else:
         inner = best_m.group(1)
         add = {
@@ -606,24 +322,23 @@ def parse(text: str, quote_level: int = 0) -> list[Block]:
             i += 1
             continue
 
+        # 整行手写锚点（`<a id="item-1-1"></a>`）：只当跳转目标，不进正文。
+        # 参考板子里每个小节前面都贴着这么一行，不跳过就会在预览里多出
+        # 一行字面量，还占地方。
+        if _ANCHOR_LINE_RE.match(line):
+            i += 1
+            continue
+
         # 空行
         if not line.strip():
             i += 1
             continue
 
-        # 块级 HTML：整块原样保留，里面的 Markdown 不再解析。
-        #
-        # 只有「一行以白名单块级标签开头」才算，而且要求它自己闭合
-        # （或者到下一个空行）——手写的 `<span>` 那种行内标签不会被
-        # 当成整块 HTML 吞掉。这样 `<div style="...">...</div>`、
-        # 多行的 `<table>` 都能原样进预览。
-        if _html_block_start(line):
-            j = _html_block_span(lines, i)
-            raw = "\n".join(lines[i:j])
-            cleaned = sanitize_html(raw).strip()
-            if cleaned:
-                blocks.append(Block("html", raw=cleaned))
-            i = j
+        # 目录占位：一行 `[TOC]`。先占个空块，等整篇切完页，
+        # split_pages 会把全篇标题和页码填进它的 `toc` 里。
+        if _TOC_RE.match(line):
+            blocks.append(Block("toc"))
+            i += 1
             continue
 
         # 缩进代码块：行首 4 个空格。
@@ -771,7 +486,8 @@ def parse(text: str, quote_level: int = 0) -> list[Block]:
             l2 = lines[i]
             if para and (
                 _FENCE_RE.match(l2) or _HEADING_RE.match(l2)
-                or _hr_or_html_block(l2, lines, i)
+                or _TOC_RE.match(l2)
+                or _HR_RE.match(l2)
                 or _QUOTE_RE.match(l2)
                 or _UL_RE.match(l2) or _OL_RE.match(l2)
                 or _COMMENT_RE.match(l2)
@@ -801,11 +517,6 @@ def parse(text: str, quote_level: int = 0) -> list[Block]:
                 b.quote_level = quote_level
 
     return blocks
-
-
-def _hr_or_html_block(line: str, lines: list[str], i: int) -> bool:
-    """这一行是不是分隔线，或者是块级 HTML 的开头。"""
-    return bool(_HR_RE.match(line) or _html_block_start(line))
 
 
 # ---------------------------------------------------------------------------
@@ -897,28 +608,61 @@ def _break_candidates(lines: list[str]) -> list[int]:
     """可以在它**前面**断页的行号。
 
     只在「块边界」断：空行之后、或者标题之前。段中间、代码块中间、
-    表格中间、HTML 块中间断页，翻过去会看到一个从半句开始的页面，
+    表格中间断页，翻过去会看到一个从半句开始的页面，
     比页长了还难受。
     """
     inside = _fence_flags(lines)
-    html = _html_flags(lines)
     out: list[int] = []
     for i in range(1, len(lines)):
         if inside[i] or inside[i - 1]:
             # 代码块整体不拆：只有围栏块的前一行（块外）可以断
             continue
-        if html[i] or html[i - 1]:
-            # HTML 块也不拆：整块是一张表格 / 一个卡片时，劈开就烂了
-            continue
         prev = lines[i - 1]
         cur = lines[i]
-        # 上一个块结束（空行）之后
+
+        def _anchor_before(idx: int) -> int:
+            """标题上面（可能隔着空行）贴着的 `<a id=...>` 行号；没有返回 -1。"""
+            k = idx - 1
+            while k > 0 and not lines[k].strip():
+                k -= 1
+            if k > 0 and _ANCHOR_RE.search(lines[k]) and \
+                    not lines[k].lstrip().startswith("#"):
+                return k
+            return -1
+
+        is_heading = cur.lstrip().startswith("#") or _TOC_RE.match(cur)
+        # 标题前面：紧贴着标题起新页，正好是「换一页」。
+        # 标题上面贴着锚点行的话，断在锚点行前面，让锚点跟标题同页——
+        # 不然锚点留在上一页末尾，点目录跳过来只看到一张只有锚点的空纸。
+        if is_heading:
+            k = _anchor_before(i)
+            out.append(k if k > 0 else i)
+            continue
+        # 上一个块结束（空行）之后。
+        # 空行后面紧跟标题时这里先命中，所以标题带锚点的情况要在上面拦掉。
         if not prev.strip():
             out.append(i)
             continue
-        # 标题前面：紧贴着标题起新页，正好是「换一页」
-        if cur.lstrip().startswith("#"):
-            out.append(i)
+    return out
+
+
+def collect_headings(lines: list[str]) -> list[tuple[int, int, str]]:
+    """整篇标题：(行号, 级别, 文字)。围栏代码里的 `#` 不算。
+
+    目录和编辑器那个「跳到标题」都靠它；两边共用同一份扫描规则，
+    不然会出现「目录里看得到、下拉框里找不到」这种对不上的事。
+    """
+    inside = _fence_flags(lines)
+    out: list[tuple[int, int, str]] = []
+    for i, line in enumerate(lines):
+        if inside[i]:
+            continue
+        m = _HEADING_RE.match(line)
+        if not m:
+            continue
+        text = _plain(_split_inline(m.group(2))).strip()
+        if text:
+            out.append((i, len(m.group(1)), text))
     return out
 
 
@@ -946,6 +690,10 @@ def _pull_heading_back(lines: list[str], inside: list[bool],
     标题落在页底、它的正文翻到下一页，读起来像两个八竿子打不着的东西。
     `#include` 那种在围栏代码块里的行也以 `#` 开头，所以要拿 inside
     排掉——不然会把一个代码块从中间提上来。
+
+    标题上面那行如果是 `<a id="item-1-1"></a>` 这种锚点，得跟标题留在
+    同一页——不然锚点落在上一页末尾，手写目录点过来就翻到一张只有
+    锚点的纸上了。
     """
     j = end - 1
     while j > start and not lines[j].strip():
@@ -954,8 +702,19 @@ def _pull_heading_back(lines: list[str], inside: list[bool],
         return end
     if inside[j] or j not in candidates:
         return end
-    if lines[j].lstrip().startswith("#"):
-        return j
+    if not (lines[j].lstrip().startswith("#") or _TOC_RE.match(lines[j])):
+        return end
+    # 往标题上面找：越过空行和锚点行，落在第一个能断的地方。
+    # 找不到就返回 end（不动），宁可标题留在页底。
+    k = j - 1
+    while k > start:
+        t = lines[k].strip()
+        if not t or _ANCHOR_RE.search(t):
+            k -= 1
+            continue
+        break
+    if k >= start and k in candidates and not inside[k]:
+        return k
     return end
 
 
@@ -975,12 +734,14 @@ def split_pages(text: str, page_lines: int = PAGE_LINES) -> list[Page]:
 
     n = len(lines)
     inside_flags = _fence_flags(lines)
+    # 全篇标题先扫出来：目录条目和页码要用，`[TOC]` 占的高度也要按它估。
+    headings = collect_headings(lines)
     candidates = set(_break_candidates(lines))
     # 手写分页符。代码块里的那一行不算——围栏里的一切都是字面量。
     forced = {i for i in range(n)
               if not inside_flags[i] and _PAGE_BREAK_RE.match(lines[i])}
-    # 每个围栏代码块 / HTML 块的 [起, 止)。断页点绝不允许落进块内部。
-    fences = _fence_block_spans(lines) + list(_html_block_spans(lines))
+    # 每个围栏代码块的 [起, 止)。断页点绝不允许落进块内部。
+    fences = _fence_block_spans(lines)
 
     def _inside_fence(idx: int) -> tuple[int, int] | None:
         """idx 落在哪个代码块里（含围栏行）；不在任何一个里就返回 None。"""
@@ -1027,7 +788,11 @@ def split_pages(text: str, page_lines: int = PAGE_LINES) -> list[Page]:
                 # 它渲染出来是空的，新的一页从它下一行干净地开始。
                 forced_end = i + 1
                 break
+            # `[TOC]` 一行会展开成整张目录——按标题条数估算它占几行，
+            # 不然一页只有一行占位、实际排出来却是十几条，整页溢出。
             line_cost = _unit_cost(lines[i])
+            if not inside_flags[i] and _TOC_RE.match(lines[i]):
+                line_cost = 1.0 + 0.9 * max(1, len(headings))
             if cost + line_cost > page_lines and i > start:
                 if i in candidates:
                     last_good = i
@@ -1074,7 +839,34 @@ def split_pages(text: str, page_lines: int = PAGE_LINES) -> list[Page]:
     if not pages:
         pages.append(Page(text="", blocks=[], start_line=0, end_line=0,
                           title="第 1 页"))
+    _fill_toc(pages, headings)
     return pages
+
+
+def _fill_toc(pages: list[Page], headings: list[tuple[int, int, str]]) -> None:
+    """把全篇标题和页码填进每个 `toc` 块。
+
+    行号是**全文**的行号（编辑器那边点一下要能跳到那一行），
+    页码从 1 数（给人看的是第几页）。
+    """
+    if not headings:
+        for pg in pages:
+            for b in pg.blocks:
+                if b.kind == "toc":
+                    b.toc = []
+        return
+    entries: list[tuple[int, str, int, int]] = []
+    for line_no, level, text in headings:
+        pg_no = 1
+        for i, pg in enumerate(pages):
+            if pg.start_line <= line_no < pg.end_line:
+                pg_no = i + 1
+                break
+        entries.append((level, text, line_no, pg_no))
+    for pg in pages:
+        for b in pg.blocks:
+            if b.kind == "toc":
+                b.toc = list(entries)
 
 
 def _page_title(blocks: list[Block], index: int) -> str:

@@ -135,6 +135,12 @@ class _PageBlock(QWidget):
 
     # -- 内容 --------------------------------------------------------------
 
+    def set_page(self, page: Page, text: str) -> None:
+        # 给的是切好页、目录条目已经填好的块——而不是原始文本再解析一遍。
+        # 整篇另解析的话 `[TOC]` 那一页只看得到它自己，全篇的标题和页码
+        # 就都没了（mdparser._fill_toc 填的正是这份 blocks）。
+        self.view.set_blocks(page.blocks, text)
+
     def set_text(self, text: str) -> None:
         self.view.set_markdown(text)
 
@@ -145,6 +151,10 @@ class _PageBlock(QWidget):
     def line_offset(self, local_line: int) -> int:
         """这一页里第 local_line 行离纸顶多远（页面内的像素）。"""
         return self.view.line_offset(local_line)
+
+    def heading_offset(self, text: str) -> Optional[int]:
+        """按标题文字找它在这一页版面里的 y 坐标。"""
+        return self.view.heading_offset(text)
 
     def scroll_to_heading(self, anchor: int) -> None:
         self.view.scroll_to_heading(anchor)
@@ -244,6 +254,10 @@ class PaperView(QScrollArea):
     page_changed = Signal(int)
     # 缩放变了（自动适应或手动），参数是新的系数
     zoom_changed = Signal(float)
+    # 点了 `[TOC]` 里某一条：带出全局行号（从 0 数）
+    line_link_clicked = Signal(int)
+    # 点了手写目录里的自定义锚点（`[快读](#item-1-1)`）：带出锚点名
+    anchor_link_clicked = Signal(str)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -355,7 +369,7 @@ class PaperView(QScrollArea):
             self._rebuild(pages)
         else:
             for blk, pg in zip(self._blocks, pages):
-                blk.set_text(pg.text)
+                blk.set_page(pg, pg.text)
         total = len(self._blocks)
         for i, blk in enumerate(self._blocks):
             blk.set_page_number(i, total)
@@ -419,9 +433,15 @@ class PaperView(QScrollArea):
         self.verticalScrollBar().setValue(self._blocks[i].y())
 
     def page_of_line(self, line_no: int) -> int:
-        """第 line_no 行落在哪一页。"""
+        """第 line_no 行落在哪一页。
+
+        行号区间是左闭右开 [start_line, end_line)，分页时相邻两页在
+        边界那一行上是「上一页的 end_line == 下一页的 start_line」。
+        这里必须用 `<`：用 `<=` 的话边界行会先撞上上一页，锚点正好
+        贴在页首时就会翻到前一页去（跳到 item-5-1 落到 50 页尾的根）。
+        """
         for i, pg in enumerate(self._pages):
-            if pg.start_line <= line_no <= pg.end_line:
+            if pg.start_line <= line_no < pg.end_line:
                 return i
         return max(0, len(self._pages) - 1)
 
@@ -441,6 +461,31 @@ class PaperView(QScrollArea):
             max(0, blk.y() + int(round(PAD_TOP * blk.scale())) + off
                 - SPACE.MD))
 
+    def scroll_to_heading_text(self, text: str, line_no: int = -1) -> None:
+        """滚到标题「text」——按标题文字在版面上定位，不是按行号。
+
+        源文本行号跟 Qt 文档块号差着空行和 `<a id>` 这些不占块
+        的东西，同行号去查会偏到标题下面几行去。所以就地问这一页的
+        版面：「这个标题文字在哪儿」，找不到再退回按行号估。
+        """
+        if not self._blocks:
+            return
+        i = self.page_of_line(line_no) if line_no >= 0 else 0
+        blk = self._blocks[i]
+        off = blk.heading_offset(text) if text else None
+        if off is None and line_no >= 0:
+            self.scroll_to_line(line_no)
+            return
+        if off is None:
+            off = 0
+        top = blk.y() + int(round(PAD_TOP * blk.scale()))
+        # 标题要是落在纸页上半截，直接滚到页顶就行——别为了把标题顶到
+        # 视野最上面，把这一页的前文也截掉，看着像「跳错页」。
+        if off <= 80:
+            self.verticalScrollBar().setValue(max(0, blk.y()))
+            return
+        self.verticalScrollBar().setValue(max(0, top + int(off) - SPACE.MD * 2))
+
     # -- 内部 --------------------------------------------------------------
 
     def _rebuild(self, pages: list[Page]) -> None:
@@ -455,7 +500,10 @@ class PaperView(QScrollArea):
             # 新造的纸是 1.0，得立刻跟上当前缩放——否则重建的那一下
             # 会看到一摞「原尺寸纸」闪过去。
             blk.set_scale(self._zoom)
-            blk.set_text(pg.text)
+            blk.set_page(pg, pg.text)
+            # 目录里点一条：转给外面，由模板页翻页并把光标带过去。
+            blk.view.line_link_clicked.connect(self.line_link_clicked)
+            blk.view.anchor_link_clicked.connect(self.anchor_link_clicked)
             # 插在最后那个 stretch 之前
             self._lay.insertWidget(self._lay.count() - 1, blk)
             self._blocks.append(blk)

@@ -75,6 +75,24 @@ def _page_texts(text: str) -> list[str]:
     return [p.text for p in pages] or [""]
 
 
+def _page_blocks(text: str):
+    """切页后的 `Page` 列表——PDF 走跟屏幕同一份 blocks。
+
+    不能用 `p.text` 再 `parse()` 一遍：`[TOC]` 页在 `split_pages` 里
+    才被填进全篇的标题和页码，再解析一次就只剩它自己，纸上的目录
+    会变回「还没有标题」。
+    """
+    pages = split_pages(text or "")
+    return pages or []
+
+
+def _blocks_html(blocks) -> str:
+    """一组已经解析好的块 → 浅色 HTML。"""
+    with forced_light():
+        html = render_html(blocks)
+    return html.replace('background:transparent;', 'background:#ffffff;', 1)
+
+
 def _paper_html(md: str) -> str:
     """一段 Markdown → 浅色 HTML。
 
@@ -134,6 +152,7 @@ def export_pdf(path: str, text: str, title: str = "") -> int:
     页脚页码也才对得上屏幕上看到的数字。
     """
     texts = _page_texts(text)
+    page_blocks = _page_blocks(text)
 
     writer = QPdfWriter(path)
     writer.setResolution(DPI)
@@ -166,7 +185,8 @@ def export_pdf(path: str, text: str, title: str = "") -> int:
         logic_body_h = max(1, int(round(body_h / scale)))
 
         for idx, body in enumerate(texts):
-            doc = _make_doc(_paper_html(body), logic_w)
+            blocks = page_blocks[idx].blocks if idx < len(page_blocks) else parse(body)
+            doc = _make_doc(_blocks_html(blocks), logic_w)
             content_h = max(1, int(doc.size().height()))
 
             # 内容可能比纸高（比如一个大代码块整块留在了这一页）。

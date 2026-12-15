@@ -160,6 +160,12 @@ class MdView(QTextBrowser):
 
     # 点了正文里的页内锚点（第几个标题）
     heading_clicked = Signal(int)
+    # 点了 `[TOC]` 目录里某一条的页码：带出来的是**全局行号**（从 0 数）。
+    # 预览这边自己滚不到别的页，交给 paperview / 模板页去翻页并定位。
+    line_link_clicked = Signal(int)
+    # 点了手写目录里的 `[文字](#自定义锚点)`：带出来的是锚点名（不带 #）。
+    # 锚点可能在任何一页，翻页同样得交给外面。
+    anchor_link_clicked = Signal(str)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -215,6 +221,17 @@ class MdView(QTextBrowser):
         self._blocks = M.parse(text)
         self._repaint()
 
+    def set_blocks(self, blocks: list[Block], text: Optional[str] = None) -> None:
+        """直接给已经切好/带目录条目的块（paperview 分页时用）。
+
+        `text` 只用来判「内容是不是没变」：没变就不重排，避免每次刷新
+        都把预览滚回顶上。目录里的页码是切页之后才知道的，所以同一份
+        源文本也会反复 set_blocks——不能只看文本。
+        """
+        self._text = "" if text is None else text
+        self._blocks = list(blocks)
+        self._repaint()
+
     def line_offset(self, line_no: int) -> int:
         """第 line_no 行（从 0 数）离文档顶端多少像素。
 
@@ -233,6 +250,28 @@ class MdView(QTextBrowser):
             return int(rect.top())
         except Exception:  # noqa: BLE001
             return 0
+
+    def heading_offset(self, text: str) -> Optional[int]:
+        """按标题文字找它在版面上的 y 坐标（页面内像素）。
+
+        源文本的行号跟 Qt 文档里的块号对不上：空行、`<a id>` 这种
+        被吃掉的块都不占文档块。要跳到某个标题，只能拿标题文字去
+        已排好的文档里找，不能按行号硬算，不然会落到标题下面几行。
+        """
+        want = (text or "").strip()
+        if not want:
+            return None
+        try:
+            doc = self.document()
+            b = doc.begin()
+            while b.isValid():
+                if b.text().strip() == want:
+                    rect = doc.documentLayout().blockBoundingRect(b)
+                    return int(rect.top())
+                b = b.next()
+        except Exception:  # noqa: BLE001
+            return None
+        return None
 
     def outline(self) -> list[tuple[int, str]]:
         return M.outline(self._blocks)
@@ -283,6 +322,19 @@ class MdView(QTextBrowser):
                 return
             self.scroll_to_heading(idx)
             self.heading_clicked.emit(idx)
+            return
+        if s.startswith("#ln"):
+            try:
+                ln = int(s[3:])
+            except ValueError:
+                return
+            self.line_link_clicked.emit(ln)
+            return
+        if s.startswith("#") and len(s) > 1:
+            # 手写目录 `[快读](#item-1-1)` 这种自定义锚点：一律交给外面。
+            # 页面是一张张纸拆开画的，本页里 Qt 自己滚也滚不出纸外——外面
+            # 按锚点找到它在哪一行，再翻页、把编辑器的光标一起带过去。
+            self.anchor_link_clicked.emit(s[1:])
             return
         if s.startswith(("http://", "https://")):
             QDesktopServices.openUrl(url)
@@ -499,6 +551,10 @@ def _render_block(b: Block) -> str:
             f'</td></tr></table>'
         )
 
+    # -- 自动目录（`[TOC]`）--
+    if b.kind == "toc":
+        return _render_toc(b)
+
     # -- 分隔线 --
     if b.kind == "hr":
         return (
@@ -510,18 +566,7 @@ def _render_block(b: Block) -> str:
     if b.kind == "table":
         return _render_table(b, body_px)
 
-    # -- 原样 HTML 块 --
-    #
-    # 写模板时从别处贴进来的 `<div style="...">`、`<table>` 之类。
-    # 清洗在解析阶段（mdparser.sanitize_html）就做完了，这里直接输出，
-    # 不再转义——否则用户看到的又是标签字面量。
-    if b.kind == "html":
-        return (
-            f'<div style="margin:{6 * q:.0f}px 0 {10 * q:.0f}px 0; '
-            f'color:{tn.text};">{b.raw}</div>'
-        )
-
-    return ""
+    # -- 自动目录（`[TOC]`）--
 
 
 def _code_html(b: Block) -> str:
@@ -545,6 +590,47 @@ def _code_html(b: Block) -> str:
         else:
             out.append(f'<span style="color:{color};">{esc}</span>')
     return "".join(out)
+
+
+def _render_toc(b: Block) -> str:
+    """`[TOC]` 展开成的目录。
+
+    每条：缩进（按标题级别）+ 标题文字 + 点线 + 页码。
+    整条挂 `href="#ln<行号>"`，点了由 MdView 发信号、模板页翻到那一页
+    并把光标带过去——预览各页是各自独立的 QTextBrowser，不能指望 Qt
+    自己跨页跳。页码就是那标题所在页的页号，跟纸脚上印的是同一个数。
+    """
+    q = _q()
+    tn = _tone()
+    entries = list(b.toc)
+    if not entries:
+        return (
+            f'<div style="margin:{4 * q:.0f}px 0 {8 * q:.0f}px 0; '
+            f'color:{tn.faint}; font-size:{BODY_PX * q * 0.92:.1f}px;">'
+            f'（目录：还没有标题）</div>'
+        )
+    rows: list[str] = []
+    for level, text, line_no, page_no in entries:
+        indent = max(0, min(level - 1, 4)) * 15 * q
+        # 高亮标题的字重，跟正文里一眼能分开；H1 再大一号。
+        weight = "600" if level <= 2 else "400"
+        size = BODY_PX * q * (1.04 if level == 1 else 0.95)
+        color = tn.text_strong if level <= 2 else tn.text
+        rows.append(
+            f'<div style="margin:0 0 {4 * q:.0f}px {indent:.0f}px; '
+            f'font-size:{size:.1f}px; line-height:1.5;">'
+            f'<a href="#ln{line_no}" style="color:{color}; '
+            f'text-decoration:none; font-weight:{weight};">'
+            f'{_esc(text)}</a>'
+            f'<span style="color:{tn.faint};"> …… </span>'
+            f'<a href="#ln{line_no}" style="color:{tn.link}; '
+            f'text-decoration:none;">{page_no}</a>'
+            f'</div>'
+        )
+    return (
+        f'<div style="margin:{6 * q:.0f}px 0 {12 * q:.0f}px 0;">'
+        + "".join(rows) + "</div>"
+    )
 
 
 def _render_table(b: Block, body_px: float) -> str:
@@ -589,11 +675,6 @@ def _inline(spans: list[Span]) -> str:
     out: list[str] = []
     for sp in spans:
         if not sp.text:
-            continue
-        if sp.html:
-            # 行内 HTML 标签（`<span style=...>`、`<br>` 等）：
-            # 解析阶段已清洗过，这里原样输出，不转义。
-            out.append(sp.text)
             continue
         txt = _esc(sp.text).replace("\n", "<br>")
 

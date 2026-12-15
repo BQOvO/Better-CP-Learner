@@ -77,13 +77,17 @@ def load_doc(store) -> str:
     """读出一整篇。读不到就返回空串（调用方自己决定给不给新手稿）。
 
     按新到老找三层，见模块开头。返回的是**正文**，不含分页信息。
+
+    `template_text` **存在但是空的**，要按空的返回：那是人家自己把
+    编辑区清空了，不能当成「没存过」去翻旧版那层默认稿。以前就是这样
+    翻回 `template_pages` 里的旧 STARTER，看起来像更新把板子重置了。
     """
     try:
-        raw = store.get_setting(TEXT_KEY, "")
+        raw = store.get_setting(TEXT_KEY, None)
     except Exception:  # noqa: BLE001
-        raw = ""
-    if isinstance(raw, str) and raw.strip():
-        return raw
+        raw = None
+    if raw is not None:
+        return raw if isinstance(raw, str) else ""
 
     # 上一版：页数组拼起来
     pages = load_pages(store)
@@ -92,10 +96,25 @@ def load_doc(store) -> str:
 
     # 更早：一整篇纯文本
     try:
-        old = store.get_setting(OLD_KEY, "")
+        old = store.get_setting(OLD_KEY, None)
     except Exception:  # noqa: BLE001
-        old = ""
+        old = None
     return old if isinstance(old, str) else ""
+
+
+def has_saved_doc(store) -> bool:
+    """库里有没有存过模板（哪怕是存了个空的）。
+
+    用来区分「第一次用，给新手稿」和「人家自己清空了，别把默认稿塞
+    回去」。
+    """
+    for key in (TEXT_KEY, SETTING_KEY, OLD_KEY):
+        try:
+            if store.get_setting(key, None) is not None:
+                return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
 
 
 def save_doc(store, text: str) -> None:
