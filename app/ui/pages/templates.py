@@ -38,8 +38,9 @@ from typing import Optional
 from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
-    QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QMessageBox,
-    QPlainTextEdit, QPushButton, QSpinBox, QSplitter, QVBoxLayout, QWidget,
+    QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QSplitter,
+    QVBoxLayout, QWidget,
 )
 
 from app.core import mdexport as X
@@ -58,8 +59,8 @@ PREVIEW_DELAY_MS = 220
 # 自动保存的间隔。切页面、关窗口都会立刻存一次，这里只是兜底。
 AUTOSAVE_MS = 3000
 
-# 导出时的默认文件名
-DEFAULT_NAME = "赛场速查"
+# 导出时的默认文件名（旧常量，保留给别处引用；真值在 mdpages）
+DEFAULT_NAME = mdpages.EXPORT_NAME_DEFAULT
 
 
 def _is_dark_now() -> bool:
@@ -852,6 +853,25 @@ class TemplatesPage(QWidget):
         head.addStretch(1)
         ev.addLayout(head)
 
+        # 导出文件名：放在「编辑」标题上方。名字只影响导出时的默认文件名，
+        # 扩展名由导出自动补（.md / .pdf），所以这里只收名字。
+        name_row = QHBoxLayout()
+        name_row.setContentsMargins(SPACE.XS, 0, SPACE.SM, 0)
+        name_row.setSpacing(SPACE.XS)
+        self._name_label = QLabel("导出文件名")
+        self._name_label.setStyleSheet(
+            f"color:{P.dim2}; font-size:{SIZE.MICRO}px; background:transparent;")
+        name_row.addWidget(self._name_label)
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText(mdpages.EXPORT_NAME_DEFAULT)
+        self.name_edit.setToolTip(
+            "导出 .md / .pdf 时默认用这个名字，扩展名自动补；保存时仍可改")
+        self.name_edit.setFixedHeight(CONTROL.SM)
+        self.name_edit.setStyleSheet(self._name_edit_qss())
+        self.name_edit.textEdited.connect(self._on_name_changed)
+        name_row.addWidget(self.name_edit, 1)
+        ev.addLayout(name_row)
+
         self.editor = Editor()
         self.editor.textChanged.connect(self._on_text_changed)
         # 滚编辑区，预览跟着滚到同一段。接滚动条而不是光标：
@@ -864,6 +884,14 @@ class TemplatesPage(QWidget):
         # 「视口最顶上那行」联动，光标溜下去以后右边还停在上头。
         self.editor.cursorPositionChanged.connect(self._on_cursor_moved)
         ev.addWidget(self.editor, 1)
+
+    def _on_name_changed(self, text: str) -> None:
+        """导出文件名改了：标脏并走自动保存。"""
+        if self._loading:
+            return
+        self._dirty = True
+        self._save_timer.start(AUTOSAVE_MS)
+        self._update_status()
 
     def _build_preview(self) -> None:
         self.preview_panel = QWidget()
@@ -1602,6 +1630,8 @@ class TemplatesPage(QWidget):
             cur = self.editor.textCursor()
             cur.setPosition(0)
             self.editor.setTextCursor(cur)
+            self.name_edit.setText(
+                mdpages.load_export_name(self.state.store))
         finally:
             self._loading = False
 
@@ -1613,6 +1643,31 @@ class TemplatesPage(QWidget):
     def _doc_text(self) -> str:
         """整篇原文。导出和统计都用它。"""
         return self.editor.toPlainText()
+
+    def _export_name(self) -> str:
+        """配置框里的导出文件名。空着就回落到默认名。
+
+        框里只填名字（扩展名由导出自动补）。万一手滑把 .md/.pdf 也写进去，
+        这里剥掉，免得出个「xxx.md.md」。
+        """
+        name = (self.name_edit.text() or "").strip()
+        if name.lower().endswith((".md", ".pdf")):
+            name = name[:-3].strip()
+        return name or mdpages.EXPORT_NAME_DEFAULT
+
+    def _name_edit_qss(self) -> str:
+        """导出文件名输入框的样式，跟着主题走。"""
+        return f"""
+            QLineEdit {{
+                background: transparent;
+                border: 1px solid {P.line};
+                border-radius: {RADIUS.XS}px;
+                color: {P.dim};
+                font-size: {SIZE.MICRO}px;
+                padding: 0 6px;
+            }}
+            QLineEdit:focus {{ border-color: {P.accent}; }}
+        """
 
     def _save(self, force: bool = False) -> None:
         """存进库。
@@ -1626,6 +1681,8 @@ class TemplatesPage(QWidget):
             return
         try:
             mdpages.save_doc(self.state.store, self.editor.toPlainText())
+            mdpages.save_export_name(
+                self.state.store, self.name_edit.text())
         except Exception as e:  # noqa: BLE001
             import logging
 
@@ -2170,7 +2227,7 @@ class TemplatesPage(QWidget):
         if self._ask_export_standard(md):
             md = X.to_standard(md)
 
-        default = str(Path.home() / f"{DEFAULT_NAME}.md")
+        default = str(Path.home() / f"{self._export_name()}.md")
         path, _ = QFileDialog.getSaveFileName(
             self, "导出 Markdown", default, "Markdown (*.md);;所有文件 (*.*)")
         if not path:
@@ -2191,7 +2248,7 @@ class TemplatesPage(QWidget):
         """导出真分页的 .pdf。"""
         from app.ui import pdfexport
 
-        default = str(Path.home() / f"{DEFAULT_NAME}.pdf")
+        default = str(Path.home() / f"{self._export_name()}.pdf")
         path, _ = QFileDialog.getSaveFileName(
             self, "导出 PDF", default, "PDF (*.pdf);;所有文件 (*.*)")
         if not path:
@@ -2199,7 +2256,7 @@ class TemplatesPage(QWidget):
 
         try:
             sheets = pdfexport.export_pdf(
-                path, self._doc_text(), title=DEFAULT_NAME)
+                path, self._doc_text(), title=self._export_name())
         except Exception as e:  # noqa: BLE001
             QMessageBox.warning(self, "导不出来", str(e))
             return
@@ -2314,12 +2371,14 @@ class TemplatesPage(QWidget):
                 b.setStyleSheet(qss)
 
         for name in ("count_label", "count_label_bottom", "status_label",
-                     "editor_head", "preview_head"):
+                     "editor_head", "preview_head", "_name_label"):
             w = getattr(self, name, None)
             if w is not None:
                 w.setStyleSheet(
                     f"color:{P.dim2}; font-size:{SIZE.MICRO}px;"
                     f"background:transparent;")
+
+        self.name_edit.setStyleSheet(self._name_edit_qss())
 
         ed = getattr(self, "editor", None)
         if ed is not None:

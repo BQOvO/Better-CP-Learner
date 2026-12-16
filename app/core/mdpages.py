@@ -38,6 +38,8 @@ from typing import Optional
 SETTING_KEY = "template_pages"
 TEXT_KEY = "template_text"
 OLD_KEY = "template_content"
+NAME_KEY = "template_export_name"
+EXPORT_NAME_DEFAULT = "赛场速查"
 FORMAT_VERSION = 1
 
 
@@ -120,6 +122,22 @@ def has_saved_doc(store) -> bool:
 def save_doc(store, text: str) -> None:
     """写回一整篇。"""
     store.set_setting(TEXT_KEY, text or "")
+
+
+def load_export_name(store) -> str:
+    """读导出的默认文件名（不带扩展名）。没配过就给默认值。"""
+    try:
+        raw = store.get_setting(NAME_KEY, None)
+    except Exception:  # noqa: BLE001
+        raw = None
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return EXPORT_NAME_DEFAULT
+
+
+def save_export_name(store, name: str) -> None:
+    """存导出的默认文件名。空串当没配过，回落到默认值。"""
+    store.set_setting(NAME_KEY, (name or "").strip() or EXPORT_NAME_DEFAULT)
 
 
 def join_pages(pages: list[str]) -> str:

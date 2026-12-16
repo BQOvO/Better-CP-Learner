@@ -609,10 +609,14 @@ def _render_block(b: Block, lead: str = "") -> str:
             mark_color = tn.muted
         else:
             mark_color = tn.muted
-        lead_html = (
-            f'<span style="color:{mark_color}; font-weight:600;">'
-            f'{_esc(b.marker)}</span>&nbsp;&nbsp;'
-        )
+        if b.cont:
+            # 跨页续段：不重画序号/圆点，文字对齐到上一页的正文位置
+            lead_html = f'<span style="font-size:1px;">&nbsp;&nbsp;&nbsp;&nbsp;</span>'
+        else:
+            lead_html = (
+                f'<span style="color:{mark_color}; font-weight:600;">'
+                f'{_esc(b.marker)}</span>&nbsp;&nbsp;'
+            )
         return (
             f'<div style="margin:0 0 {4 * q:.0f}px {indent:.0f}px; '
             f'line-height:1.7; color:{tn.text};">'
@@ -725,11 +729,13 @@ def _code_html_anchored(b: Block) -> str:
 
     colors = _syn_colors()
     start = b.line if b.line >= 0 else -1
+    # 首段的 b.line 是围栏那一行，正文从 +1 起；续段（cont）的 b.line
+    # 已经是它第一行正文的源行（paginate 切块时算好的），不用再跳。
+    skip = 0 if b.cont else 1
     out: list[str] = []
     for k, line in enumerate(b.lines):
         if start >= 0:
-            # 围栏那一行在块顶锚点上了；正文第一行是 start+1
-            out.append(f'<a name="{source_anchor(start + 1 + k)}"></a>')
+            out.append(f'<a name="{source_anchor(start + skip + k)}"></a>')
         toks = cpphl.tokenize(line, b.lang)
         for text, kind in toks:
             esc = _esc(text)
@@ -755,6 +761,8 @@ def _render_toc(b: Block, lead: str = "") -> str:
     tn = _tone()
     entries = list(b.toc)
     if not entries:
+        if b.cont:
+            return ""
         return (
             f'<div style="margin:{4 * q:.0f}px 0 {8 * q:.0f}px 0; '
             f'color:{tn.faint}; font-size:{BODY_PX * q * 0.92:.1f}px;">'
